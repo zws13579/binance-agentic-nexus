@@ -297,23 +297,33 @@ export function listKnownModels() {
   }));
 }
 
+const OFFICIAL_PROVIDER_HOSTS = {
+  'generativelanguage.googleapis.com': 'gemini',
+  'api.openai.com': 'openai',
+  'openrouter.ai': 'openrouter',
+  'api.openrouter.ai': 'openrouter',
+  'api.cloudflare.com': 'cloudflare',
+  'integrate.api.nvidia.com': 'nvidia'
+};
+
+function getOfficialProviderForUrl(rawUrl) {
+  const raw = clean(rawUrl);
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:') return '';
+    const host = u.hostname.toLowerCase().replace(/\.$/, '');
+    return OFFICIAL_PROVIDER_HOSTS[host] || '';
+  } catch {
+    return '';
+  }
+}
+
 function inferProviderFromUrl(rawUrl) {
   const raw = clean(rawUrl);
   if (!raw) return '';
   if (isLoopbackUrl(raw)) return 'magpie';
-  try {
-    const u = new URL(raw);
-    const host = u.hostname.toLowerCase();
-    const pathname = u.pathname.toLowerCase();
-    if (host.includes('generativelanguage.googleapis.com') || pathname.includes('/v1beta/decisions')) return 'gemini';
-    if (host.includes('api.openai.com')) return 'openai';
-    if (host.includes('openrouter.ai')) return 'openrouter';
-    if (host.includes('api.cloudflare.com') || pathname.includes('/ai/run/')) return 'cloudflare';
-    if (host.includes('integrate.api.nvidia.com') || pathname.includes('/v1/magpie/native/nvidia/')) return 'nvidia';
-  } catch {
-    // Fall through to model inference for malformed or unknown URLs
-  }
-  return '';
+  return getOfficialProviderForUrl(raw);
 }
 
 function inferProviderFromModel(model) {
@@ -350,13 +360,13 @@ function inferProtocolFromEndpoint(endpoint, providerHint, model) {
   try {
     const u = new URL(endpoint);
     const pathname = u.pathname.toLowerCase();
-    const host = u.hostname.toLowerCase();
+    const host = u.hostname.toLowerCase().replace(/\.$/, '');
     if (pathname.includes('/v1beta/decisions')) return 'gemini_native';
     if (pathname.includes('/ai/run/')) return 'cloudflare_native';
     if (pathname.includes('/v1/magpie/native/nvidia/v1/systemone')) return 'nvidia_nim';
     if (pathname.includes('/v1/magpie/native/nvidia/v1/decisions')) return 'openai_decisions';
-    if (host.includes('api.openai.com') && pathname.includes('/decisions')) return 'openai_decisions';
-    if (host.includes('integrate.api.nvidia.com') && pathname.includes('/systemone')) return 'nvidia_nim';
+    if (host === 'api.openai.com' && pathname.includes('/decisions')) return 'openai_decisions';
+    if (host === 'integrate.api.nvidia.com' && pathname.includes('/systemone')) return 'nvidia_nim';
     if (pathname.includes('/decisions')) return 'decisions_map';
   } catch {
     // Fall through
@@ -391,19 +401,17 @@ function normalizeOpenRouterModelId(model) {
 
 function normalizeMagpieDecisionsModelId(model) {
   const rawModel = clean(model);
-  const lower = rawModel.toLowerCase();
-  if (lower.startsWith('cloudflare-workers-ai/@cf/cloudflare/clef')) {
-    return rawModel.slice('cloudflare-workers-ai/'.length);
-  }
+  const cfStripped = rawModel.replace(/^(?:cloudflare-workers-ai|cloudflare-jev)\//i, '');
+  const lower = cfStripped.toLowerCase();
   if (lower === 'cloudflare/clef' || lower === 'cloudflare/clef-flash') {
-    return `@cf/${rawModel}`;
+    return `@cf/${cfStripped}`;
   }
-  const exact = lookupExactCatalogModel(rawModel)
-    || (lower.startsWith('openrouter/') ? lookupExactCatalogModel(rawModel.slice('openrouter/'.length)) : null);
+  const exact = lookupExactCatalogModel(cfStripped)
+    || (lower.startsWith('openrouter/') ? lookupExactCatalogModel(cfStripped.slice('openrouter/'.length)) : null);
   if (exact?.defaultProvider === 'openrouter') {
     return `openrouter/${exact.id.replace(/^openrouter\//i, '')}`;
   }
-  return rawModel;
+  return cfStripped;
 }
 
 function normalizeCloudflareModelId(model) {
@@ -457,10 +465,11 @@ function resolveMagpieRoute(baseUrl, model, explicitProvider) {
   };
 }
 
-function resolveApiKey(fileEnv, provider, explicitOverrideKey) {
+function resolveApiKey(fileEnv, provider, explicitOverrideKey, { allowProviderSpecificKey = true } = {}) {
   if (clean(explicitOverrideKey)) return clean(explicitOverrideKey);
   const primary = clean(fileEnv.DECISION_API_KEY);
   if (primary) return primary;
+  if (!allowProviderSpecificKey) return '';
   const p = clean(provider).toLowerCase();
   if (p === 'gemini' || p === 'google') return clean(fileEnv.GEMINI_API_KEY || fileEnv.GOOGLE_API_KEY);
   if (p === 'openai') return clean(fileEnv.OPENAI_API_KEY);
@@ -477,7 +486,8 @@ function resolveApiKey(fileEnv, provider, explicitOverrideKey) {
 export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides = {}) {
   const pick = key => clean(overrides[key]) || clean(runtimeEnv[key]) || clean(fileEnv[key]);
 
-  const model = clean(overrides.model) || pick('DECISION_MODEL') || DEFAULT_MODEL;
+  const explicitModel = clean(overrides.model) || pick('DECISION_MODEL');
+  let model = explicitModel || DEFAULT_MODEL;
   const explicitProvider = clean(overrides.provider) || clean(runtimeEnv.DECISION_PROVIDER) || clean(fileEnv.DECISION_PROVIDER);
   const explicitEndpoint = clean(overrides.endpoint) || clean(runtimeEnv.DECISION_ENDPOINT) || clean(fileEnv.DECISION_ENDPOINT);
   const explicitBaseUrl = clean(overrides.baseUrl) || clean(runtimeEnv.DECISION_BASE_URL) || clean(fileEnv.DECISION_BASE_URL);
@@ -491,9 +501,13 @@ export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides =
     || inferProviderFromUrl(targetUrlForProvider)
     || inferProviderFromModel(model);
 
+  const normalizedProvider = clean(provider).toLowerCase() === 'google' ? 'gemini' : clean(provider).toLowerCase();
+  const allowProviderSpecificKey = !targetUrlForProvider
+    || getOfficialProviderForUrl(targetUrlForProvider) === normalizedProvider;
+
   const fileEnabledFlag = clean(fileEnv.DECISION_ENABLED).toLowerCase();
   const explicitlyDisabledInFile = fileEnabledFlag === 'false' || fileEnabledFlag === '0';
-  const fileApiKey = resolveApiKey(fileEnv, provider, overrides.apiKey);
+  const fileApiKey = resolveApiKey(fileEnv, provider, overrides.apiKey, { allowProviderSpecificKey });
   const fileEndpointOrBase = clean(fileEnv.DECISION_ENDPOINT) || clean(fileEnv.DECISION_BASE_URL);
   const hasExplicitCallSiteTarget = Boolean(clean(overrides.endpoint) || clean(overrides.baseUrl) || clean(overrides.apiKey));
 
@@ -517,6 +531,19 @@ export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides =
   if (explicitEndpoint) {
     endpoint = explicitEndpoint;
     protocol = inferProtocolFromEndpoint(endpoint, normalizedExplicitProvider, model);
+    if (!explicitModel && protocol === 'cloudflare_native') {
+      try {
+        const u = new URL(endpoint);
+        const match = u.pathname.match(/\/ai\/run\/(.+?)\/?$/i);
+        if (match && clean(match[1])) {
+          const pathModel = normalizeCloudflareModelId(decodeURIComponent(match[1]));
+          model = pathModel;
+          effectiveModel = pathModel;
+        }
+      } catch {
+        // Keep default model if malformed URL
+      }
+    }
     if (protocol === 'nvidia_nim') effectiveModel = normalizeNvidiaModelId(model);
     else if (provider === 'openrouter') effectiveModel = normalizeOpenRouterModelId(model);
     else if (provider === 'magpie' && protocol === 'decisions_map') effectiveModel = normalizeMagpieDecisionsModelId(model);
@@ -534,19 +561,20 @@ export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides =
       } catch {
         // Keep raw behavior for malformed URLs so safety check throws clearly when used
       }
-      if (provider === 'gemini' || trimmed.includes('generativelanguage.googleapis.com')) {
+      const baseUrlOfficialProvider = getOfficialProviderForUrl(trimmed);
+      if (provider === 'gemini' || baseUrlOfficialProvider === 'gemini') {
         endpoint = pathname.endsWith('/v1beta') ? `${trimmed}/decisions` : `${trimmed}/v1beta/decisions`;
         protocol = 'gemini_native';
-      } else if (provider === 'cloudflare' || trimmed.includes('api.cloudflare.com')) {
+      } else if (provider === 'cloudflare' || baseUrlOfficialProvider === 'cloudflare') {
         const cfModel = normalizeCloudflareModelId(model);
         endpoint = accountId ? `${trimmed}/accounts/${accountId}/ai/run/${cfModel}` : `${trimmed}/ai/run/${cfModel}`;
         protocol = 'cloudflare_native';
         effectiveModel = cfModel;
-      } else if (provider === 'nvidia' || trimmed.includes('integrate.api.nvidia.com')) {
+      } else if (provider === 'nvidia' || baseUrlOfficialProvider === 'nvidia') {
         endpoint = pathname === '' ? `${trimmed}/v1/systemone` : `${trimmed}/systemone`;
         protocol = 'nvidia_nim';
         effectiveModel = normalizeNvidiaModelId(model);
-      } else if (provider === 'openai' || trimmed.includes('api.openai.com')) {
+      } else if (provider === 'openai' || baseUrlOfficialProvider === 'openai') {
         endpoint = pathname === '' ? `${trimmed}/v1/decisions` : `${trimmed}/decisions`;
         protocol = 'openai_decisions';
       } else {
@@ -761,14 +789,75 @@ function serializeStateForTextInput(state) {
   return JSON.stringify(state);
 }
 
+function inferModelFamily(model) {
+  const m = clean(model);
+  if (!m) return null;
+  const entry = lookupExactCatalogModel(m);
+  if (entry?.family) return entry.family;
+  const lower = m.toLowerCase();
+  if (/^(?:google\/)?(?:models\/)?gemini-/.test(lower)) return 'gemini';
+  if (/^(?:openai\/|codex\/)?gpt-/.test(lower)) return 'openai';
+  if (lower.startsWith('nvidia/')) return 'nemotron';
+  if (/^(?:@cf\/|cloudflare-workers-ai\/|cloudflare-jev\/|cloudflare\/)/.test(lower)) return 'clef';
+  if (lower.startsWith('liquid/')) return 'liquid';
+  if (lower.startsWith('fastino/')) return 'fastino';
+  return null;
+}
+
+function assertProviderModelCompatibility(effectiveModel, resolvedConfig) {
+  const provider = clean(resolvedConfig.provider).toLowerCase();
+  const protocol = clean(resolvedConfig.protocol).toLowerCase() || 'decisions_map';
+  const endpoint = clean(resolvedConfig.endpoint);
+
+  let pathname = '';
+  try {
+    if (endpoint) pathname = new URL(endpoint).pathname.toLowerCase();
+  } catch {
+    // Let URL safety check report malformed endpoints downstream
+  }
+
+  let strictTargetVendor = null;
+  if (pathname.includes('/v1/magpie/native/nvidia/')) {
+    strictTargetVendor = 'nvidia';
+  } else if (['magpie', 'openrouter', 'decisions'].includes(provider) || (endpoint && isLoopbackUrl(endpoint))) {
+    strictTargetVendor = null;
+  } else if (provider === 'gemini' || provider === 'google' || protocol === 'gemini_native') {
+    strictTargetVendor = 'gemini';
+  } else if (provider === 'openai' || (protocol === 'openai_decisions' && getOfficialProviderForUrl(endpoint) === 'openai')) {
+    strictTargetVendor = 'openai';
+  } else if (provider === 'nvidia' || protocol === 'nvidia_nim') {
+    strictTargetVendor = 'nvidia';
+  } else if (provider === 'cloudflare' || protocol === 'cloudflare_native') {
+    strictTargetVendor = 'cloudflare';
+  }
+
+  if (!strictTargetVendor) return;
+  const expectedFamilyMap = {
+    gemini: 'gemini',
+    openai: 'openai',
+    nvidia: 'nemotron',
+    cloudflare: 'clef'
+  };
+  const expectedFamily = expectedFamilyMap[strictTargetVendor];
+  const modelFamily = inferModelFamily(effectiveModel);
+  if (modelFamily && modelFamily !== expectedFamily) {
+    const err = new Error(
+      `Model "${effectiveModel}" (family "${modelFamily}") is incompatible with provider "${strictTargetVendor}" (${protocol}); set a compatible DECISION_MODEL.`
+    );
+    err.code = 'DECISION_INCOMPATIBLE_PROVIDER_MODEL';
+    throw err;
+  }
+}
+
 function formatEffectiveModelForProtocol(model, protocol, endpoint, provider = '') {
   const m = clean(model);
   const p = clean(provider).toLowerCase();
+  const officialProvider = endpoint ? getOfficialProviderForUrl(endpoint) : '';
   if (protocol === 'gemini_native') {
     return m.replace(/^(?:google\/)?(?:models\/)?/i, '');
   }
   if (protocol === 'openai_decisions') {
-    if (endpoint && endpoint.includes('api.openai.com')) {
+    if (officialProvider === 'openai') {
       return m.replace(/^(?:openai\/|codex\/)/i, '');
     }
     return m;
@@ -777,7 +866,7 @@ function formatEffectiveModelForProtocol(model, protocol, endpoint, provider = '
     return normalizeNvidiaModelId(m);
   }
   if (protocol === 'decisions_map') {
-    if (p === 'openrouter' || (endpoint && endpoint.includes('openrouter.ai'))) {
+    if (p === 'openrouter' || officialProvider === 'openrouter') {
       return normalizeOpenRouterModelId(m);
     }
     if (p === 'magpie' || (endpoint && isLoopbackUrl(endpoint))) {
@@ -803,6 +892,8 @@ export function buildAdapterRequest(normalized, resolvedConfig) {
     endpoint,
     resolvedConfig.provider
   );
+
+  assertProviderModelCompatibility(effectiveModel, resolvedConfig);
 
   const catalogEntry = lookupCatalogModel(effectiveModel) || lookupCatalogModel(resolvedConfig.model);
   const maxScoreLevels = catalogEntry?.maxScoreLevels ?? (protocol === 'openai_decisions' ? 10 : 255);

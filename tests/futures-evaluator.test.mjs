@@ -305,9 +305,21 @@ test('futures evaluator scrubs credential key variants from evidence and nested 
         privKey: 'offline-leak-16',
         keystore: 'offline-leak-17',
         xprv: 'offline-leak-18',
+        'seed phrase': 'offline-leak-21',
+        'recovery phrase': 'offline-leak-22',
+        'backup phrase': 'offline-leak-23',
+        'wallet mnemonic': 'offline-leak-24',
+        'wallet seed': 'offline-leak-25',
+        'private key': 'offline-leak-26',
+        'api key': 'offline-leak-27',
+        'access token': 'offline-leak-28',
+        'seed.phrase': 'offline-leak-29',
+        tokenPrice: 102.5,
         nestedWallet: {
           mnemonic: 'offline-leak-19',
           seedPhrase: 'offline-leak-20',
+          'seed phrase': 'offline-leak-30',
+          'recovery phrase': 'offline-leak-31',
           seedRound: 'legit-seed-round-note'
         },
         note: 'Legitimate market observation'
@@ -317,6 +329,7 @@ test('futures evaluator scrubs credential key variants from evidence and nested 
 
   const payload = buildDecisionPayload(input, { observedAt: iso(FIXED_NOW - 1000), facts: input });
   assert.equal(payload.state.evidence[0].nestedWallet.seedRound, 'legit-seed-round-note');
+  assert.equal(payload.state.evidence[0].tokenPrice, 102.5);
   assert.doesNotMatch(JSON.stringify(payload.state), /offline-leak-/);
 
   let capturedState = null;
@@ -350,6 +363,7 @@ test('futures evaluator scrubs credential key variants from evidence and nested 
   assert.equal(capturedState.orderbook['x-goog-api-key'], undefined);
   assert.equal(capturedState.evidence[0].source, 'exchange-feed');
   assert.equal(capturedState.evidence[0].note, 'Legitimate market observation');
+  assert.equal(capturedState.evidence[0].tokenPrice, 102.5);
   assert.equal(capturedState.evidence[0].nestedWallet.seedRound, 'legit-seed-round-note');
   for (const key of [
     'BINANCE_SECRET_KEY',
@@ -366,12 +380,23 @@ test('futures evaluator scrubs credential key variants from evidence and nested 
     'walletSeed',
     'privKey',
     'keystore',
-    'xprv'
+    'xprv',
+    'seed phrase',
+    'recovery phrase',
+    'backup phrase',
+    'wallet mnemonic',
+    'wallet seed',
+    'private key',
+    'api key',
+    'access token',
+    'seed.phrase'
   ]) {
     assert.equal(capturedState.evidence[0][key], undefined);
     assert.equal(payload.state.evidence[0][key], undefined);
   }
   assert.equal(capturedState.evidence[0].nestedWallet.mnemonic, undefined);
   assert.equal(capturedState.evidence[0].nestedWallet.seedPhrase, undefined);
+  assert.equal(capturedState.evidence[0].nestedWallet['seed phrase'], undefined);
+  assert.equal(capturedState.evidence[0].nestedWallet['recovery phrase'], undefined);
   assert.doesNotMatch(JSON.stringify(capturedState), /offline-leak-/);
 });

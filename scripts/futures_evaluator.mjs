@@ -141,9 +141,10 @@ function scrub(value) {
   if (!object(value)) return value;
   const filtered = {};
   const blockedControl = /^(?:agentAssessment|decisionAssessment|jevAssessment|allowed|permissions|riskLimits|executionChecks|tradePlan|direction|setupType|confidence|recommendation)$/i;
-  const blockedCredential = /^(?:apiKey|secret|token|authorization)$|(?:api[_-]?key|secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|session[_-]?token|id[_-]?token|csrf[_-]?token|priv(?:ate)?[_-]?key|access[_-]?key|signing[_-]?key|password|passwd|pass[_-]?phrase|credential|authorization|cookie|mnemonic|seed[_-]?phrase|(?:recovery|backup)[_-]?phrase|(?:wallet|master|hd|private|account)[_-]?seed|keystore|xprv|x[_-]?(?:api|goog|mbx)[_-]?key)/i;
+  const blockedCredential = /^(?:apikey|secret|token|authorization)$|(?:apikey|secret|(?:access|refresh|auth|bearer|session|id|csrf)token|priv(?:ate)?key|accesskey|signingkey|password|passwd|passphrase|credential|authorization|cookie|mnemonic|seedphrase|(?:recovery|backup)phrase|(?:wallet|master|hd|private|account)seed|keystore|xprv|x(?:api|goog|mbx)key)/i;
   for (const [key, entry] of Object.entries(value)) {
-    if (!blockedControl.test(key) && !blockedCredential.test(key)) filtered[key] = scrub(entry);
+    const normalizedKey = key.replace(/[\s_.-]+/g, '');
+    if (!blockedControl.test(key) && !blockedCredential.test(normalizedKey)) filtered[key] = scrub(entry);
   }
   return filtered;
 }

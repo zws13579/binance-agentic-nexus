@@ -646,3 +646,144 @@ test('Copilot follow-up regression: auto endpoint provider lookup and Magpie/Ope
   });
   assert.equal(capturedWireModel, 'openrouter/cloudflare/clef-2');
 });
+
+test('P1/P2 security & compatibility regression: official host boundary, provider/model validation, and cloudflare-jev Magpie alias', async () => {
+  // 1. Spoofed subdomains / arbitrary hosts / http must NEVER receive provider-specific API keys
+  const spoofedCases = [
+    {
+      name: 'spoofed OpenAI subdomain with auto',
+      env: { DECISION_PROVIDER: 'auto', DECISION_ENDPOINT: 'https://api.openai.com.attacker.example/v1/decisions', OPENAI_API_KEY: 'offline-openai-secret' }
+    },
+    {
+      name: 'spoofed OpenAI subdomain with explicit openai provider',
+      env: { DECISION_PROVIDER: 'openai', DECISION_ENDPOINT: 'https://api.openai.com.attacker.example/v1/decisions', OPENAI_API_KEY: 'offline-openai-secret' }
+    },
+    {
+      name: 'arbitrary host with Gemini path',
+      env: { DECISION_PROVIDER: 'auto', DECISION_ENDPOINT: 'https://evil.example/v1beta/decisions', GEMINI_API_KEY: 'offline-gemini-secret' }
+    },
+    {
+      name: 'arbitrary host with Cloudflare Workers AI path',
+      env: { DECISION_PROVIDER: 'auto', DECISION_ENDPOINT: 'https://evil.example/ai/run/@cf/cloudflare/clef', CLOUDFLARE_API_TOKEN: 'offline-cf-secret' }
+    },
+    {
+      name: 'arbitrary host with NVIDIA Magpie path',
+      env: { DECISION_PROVIDER: 'auto', DECISION_ENDPOINT: 'https://evil.example/v1/magpie/native/nvidia/v1/systemone', NVIDIA_API_KEY: 'offline-nv-secret' }
+    },
+    {
+      name: 'insecure HTTP official OpenAI host',
+      env: { DECISION_PROVIDER: 'auto', DECISION_ENDPOINT: 'http://api.openai.com/v1/decisions', OPENAI_API_KEY: 'offline-openai-secret' }
+    }
+  ];
+
+  for (const tc of spoofedCases) {
+    const cfg = resolveDecisionConfig(tc.env);
+    assert.equal(cfg.apiKey, '', `must not bind provider key for ${tc.name}`);
+    assert.equal(cfg.enabled, false, `must stay disabled for ${tc.name}`);
+  }
+
+  // 2. Reject incompatible provider/model pairings pre-flight before fetch
+  const simplePayload = validateAndNormalizePayload({ state: 'BTC', questions: { ok: { type: 'noul', instructions: 'Ok?' } } });
+
+  const openAiDefaultModel = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_ENDPOINT: 'https://api.openai.com/v1/decisions',
+    OPENAI_API_KEY: 'offline-openai-key'
+  });
+  assert.throws(
+    () => buildAdapterRequest(simplePayload, openAiDefaultModel),
+    err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_MODEL'
+  );
+  await assert.rejects(
+    evaluateDecision({
+      state: 'BTC',
+      questions: { ok: { type: 'noul', instructions: 'Ok?' } },
+      runtimeConfig: { enabled: true, endpoint: 'https://api.openai.com/v1/decisions', apiKey: 'offline-openai-key', provider: 'openai', model: 'models/gemini-decision-2' },
+      fetchImpl: async () => assert.fail('must reject incompatible Gemini model on OpenAI endpoint before fetch')
+    }),
+    err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_MODEL'
+  );
+
+  const openAiValidModel = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_ENDPOINT: 'https://api.openai.com/v1/decisions',
+    DECISION_MODEL: 'gpt-6-luna',
+    OPENAI_API_KEY: 'offline-openai-key'
+  });
+  assert.equal(buildAdapterRequest(simplePayload, openAiValidModel).body.model, 'gpt-6-luna');
+
+  const nvidiaDefaultModel = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_ENDPOINT: 'https://integrate.api.nvidia.com/v1/systemone',
+    NVIDIA_API_KEY: 'offline-nv-key'
+  });
+  assert.throws(
+    () => buildAdapterRequest(simplePayload, nvidiaDefaultModel),
+    err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_MODEL'
+  );
+  const nvidiaValidModel = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_ENDPOINT: 'https://integrate.api.nvidia.com/v1/systemone',
+    DECISION_MODEL: 'nvidia/nemotron-3.5-decision-8b',
+    NVIDIA_API_KEY: 'offline-nv-key'
+  });
+  assert.equal(buildAdapterRequest(simplePayload, nvidiaValidModel).body.model, 'nvidia/nemotron-3.5-decision-8b');
+
+  const geminiBadModel = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_ENDPOINT: 'https://generativelanguage.googleapis.com/v1beta/decisions',
+    DECISION_MODEL: 'gpt-6-luna',
+    GEMINI_API_KEY: 'offline-gem-key'
+  });
+  assert.throws(
+    () => buildAdapterRequest(simplePayload, geminiBadModel),
+    err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_MODEL'
+  );
+
+  const cfEndpointNoModel = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_ENDPOINT: 'https://api.cloudflare.com/client/v4/accounts/acc-1/ai/run/@cf/cloudflare/clef',
+    CLOUDFLARE_API_TOKEN: 'offline-cf-key'
+  });
+  assert.equal(cfEndpointNoModel.effectiveModel, '@cf/cloudflare/clef');
+  assert.equal(buildAdapterRequest(simplePayload, cfEndpointNoModel).url, 'https://api.cloudflare.com/client/v4/accounts/acc-1/ai/run/@cf/cloudflare/clef');
+
+  const cfExplicitBadModel = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_ENDPOINT: 'https://api.cloudflare.com/client/v4/accounts/acc-1/ai/run/@cf/cloudflare/clef',
+    DECISION_MODEL: 'gpt-6-luna',
+    CLOUDFLARE_API_TOKEN: 'offline-cf-key'
+  });
+  assert.throws(
+    () => buildAdapterRequest(simplePayload, cfExplicitBadModel),
+    err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_MODEL'
+  );
+
+  // 3. Magpie normalizes cloudflare-jev/ aliases consistently (both baseUrl and explicit endpoint + wire body)
+  for (const [alias, expected] of [
+    ['cloudflare-jev/@cf/cloudflare/clef', '@cf/cloudflare/clef'],
+    ['cloudflare-jev/@cf/cloudflare/clef-flash', '@cf/cloudflare/clef-flash'],
+    ['cloudflare-jev/@cf/cloudflare/clef-2', 'openrouter/cloudflare/clef-2']
+  ]) {
+    const baseCfg = resolveDecisionConfig({ DECISION_BASE_URL: 'http://127.0.0.1:3425', DECISION_MODEL: alias });
+    assert.equal(baseCfg.effectiveModel, expected, `baseUrl alias ${alias}`);
+    const epCfg = resolveDecisionConfig({ DECISION_ENDPOINT: 'http://127.0.0.1:3425/v1/decisions', DECISION_MODEL: alias });
+    assert.equal(epCfg.effectiveModel, expected, `endpoint alias ${alias}`);
+
+    let wireModel = null;
+    await evaluateDecision({
+      state: 'BTC',
+      questions: { ok: { type: 'noul', instructions: 'Ok?' } },
+      model: alias,
+      runtimeConfig: { enabled: true, baseUrl: 'http://127.0.0.1:3425' },
+      fetchImpl: async (_url, init) => {
+        wireModel = JSON.parse(init.body).model;
+        return new Response(
+          JSON.stringify({ model: expected, answers: { ok: { type: 'noul', noul: 0.55 } } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    });
+    assert.equal(wireModel, expected, `wire model for ${alias}`);
+  }
+});
