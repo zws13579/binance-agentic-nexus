@@ -277,3 +277,62 @@ test('futures evaluator CLI --help and --describe-input reflect decision contrac
   assert.ok(parsed.decisionInstructions);
   assert.equal(parsed.jevInstructions, undefined);
 });
+
+test('futures evaluator scrubs credential key variants from evidence and nested objects before model call', async () => {
+  const input = makeValidInput({
+    orderbook: {
+      bestBid: 102.4,
+      bestAsk: 102.6,
+      api_key: 'offline-leak-1',
+      accessToken: 'offline-leak-2',
+      'x-goog-api-key': 'offline-leak-3'
+    },
+    evidence: [
+      {
+        source: 'exchange-feed',
+        BINANCE_SECRET_KEY: 'offline-leak-4',
+        refresh_token: 'offline-leak-5',
+        private_key: 'offline-leak-6',
+        password: 'offline-leak-7',
+        cookie: 'offline-leak-8',
+        note: 'Legitimate market observation'
+      }
+    ]
+  });
+
+  let capturedState = null;
+  const out = await evaluateFutures(input, {
+    provider: 'decision',
+    now: () => FIXED_NOW,
+    runtimeConfig: { enabled: true, endpoint: 'http://127.0.0.1:3425/v1/decisions', model: 'models/gemini-decision-2' },
+    evaluateImpl: async req => {
+      capturedState = req.state;
+      return {
+        model: 'models/gemini-decision-2',
+        provider: 'magpie',
+        answers: {
+          direction: {
+            type: 'choice',
+            choice: 'LONG',
+            confidence: 0.85,
+            probabilities: { LONG: 0.85, SHORT: 0.05, WAIT: 0.05, NO_TRADE: 0.05 }
+          }
+        },
+        metrics: { isMock: false }
+      };
+    }
+  });
+
+  assert.equal(out.success, true);
+  assert.equal(capturedState.orderbook.bestBid, 102.4);
+  assert.equal(capturedState.orderbook.bestAsk, 102.6);
+  assert.equal(capturedState.orderbook.api_key, undefined);
+  assert.equal(capturedState.orderbook.accessToken, undefined);
+  assert.equal(capturedState.orderbook['x-goog-api-key'], undefined);
+  assert.equal(capturedState.evidence[0].source, 'exchange-feed');
+  assert.equal(capturedState.evidence[0].note, 'Legitimate market observation');
+  for (const key of ['BINANCE_SECRET_KEY', 'refresh_token', 'private_key', 'password', 'cookie']) {
+    assert.equal(capturedState.evidence[0][key], undefined);
+  }
+  assert.doesNotMatch(JSON.stringify(capturedState), /offline-leak-/);
+});

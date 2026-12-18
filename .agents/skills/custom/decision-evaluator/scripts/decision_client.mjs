@@ -296,6 +296,8 @@ function inferProviderFromModel(model) {
   if (m.startsWith('@cf/cloudflare/clef') || m.startsWith('cloudflare-workers-ai/@cf/cloudflare/clef') || m.startsWith('cloudflare-jev/@cf/cloudflare/clef') || m === 'cloudflare/clef' || m === 'cloudflare/clef-flash') {
     return 'cloudflare';
   }
+  const catalogEntry = lookupCatalogModel(m);
+  if (catalogEntry?.defaultProvider) return catalogEntry.defaultProvider;
   return 'decisions';
 }
 
@@ -422,9 +424,17 @@ export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides =
   const explicitBaseUrl = clean(overrides.baseUrl) || clean(runtimeEnv.DECISION_BASE_URL) || clean(fileEnv.DECISION_BASE_URL);
   const accountId = clean(overrides.accountId) || clean(runtimeEnv.DECISION_ACCOUNT_ID) || clean(fileEnv.DECISION_ACCOUNT_ID);
 
+  const normalizedExplicitProvider = (explicitProvider && explicitProvider.toLowerCase() !== 'auto')
+    ? explicitProvider.toLowerCase()
+    : '';
+  const provider = normalizedExplicitProvider
+    || ((explicitBaseUrl && isLoopbackUrl(explicitBaseUrl)) || (explicitEndpoint && isLoopbackUrl(explicitEndpoint))
+      ? 'magpie'
+      : inferProviderFromModel(model));
+
   const fileEnabledFlag = clean(fileEnv.DECISION_ENABLED).toLowerCase();
   const explicitlyDisabledInFile = fileEnabledFlag === 'false' || fileEnabledFlag === '0';
-  const fileApiKey = resolveApiKey(fileEnv, explicitProvider || inferProviderFromModel(model), overrides.apiKey);
+  const fileApiKey = resolveApiKey(fileEnv, provider, overrides.apiKey);
   const fileEndpointOrBase = clean(fileEnv.DECISION_ENDPOINT) || clean(fileEnv.DECISION_BASE_URL);
   const hasExplicitCallSiteTarget = Boolean(clean(overrides.endpoint) || clean(overrides.baseUrl) || clean(overrides.apiKey));
 
@@ -440,12 +450,6 @@ export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides =
       enabled = true;
     }
   }
-
-  const provider = (explicitProvider && explicitProvider.toLowerCase() !== 'auto')
-    ? explicitProvider.toLowerCase()
-    : (explicitBaseUrl && isLoopbackUrl(explicitBaseUrl)) || (explicitEndpoint && isLoopbackUrl(explicitEndpoint))
-      ? 'magpie'
-      : inferProviderFromModel(model);
 
   let endpoint = null;
   let protocol = 'decisions_map';
@@ -499,6 +503,10 @@ export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides =
     } else if (provider === 'openrouter') {
       endpoint = 'https://openrouter.ai/api/v1/decisions';
       protocol = 'decisions_map';
+      if (!effectiveModel.includes('/')) {
+        const entry = lookupCatalogModel(effectiveModel);
+        if (entry?.id) effectiveModel = entry.id.replace(/^openrouter\//i, '');
+      }
     } else if (provider === 'nvidia') {
       endpoint = 'https://integrate.api.nvidia.com/v1/systemone';
       protocol = 'nvidia_nim';
@@ -709,8 +717,12 @@ function formatEffectiveModelForProtocol(model, protocol, endpoint) {
     return normalizeNvidiaModelId(m);
   }
   if (protocol === 'decisions_map') {
-    if (endpoint && endpoint.includes('openrouter.ai') && m.toLowerCase().startsWith('openrouter/')) {
-      return m.slice('openrouter/'.length);
+    if (endpoint && endpoint.includes('openrouter.ai')) {
+      if (m.toLowerCase().startsWith('openrouter/')) return m.slice('openrouter/'.length);
+      if (!m.includes('/')) {
+        const entry = lookupCatalogModel(m);
+        if (entry?.id) return entry.id.replace(/^openrouter\//i, '');
+      }
     }
     return m;
   }
@@ -728,6 +740,18 @@ export function buildAdapterRequest(normalized, resolvedConfig) {
     protocol,
     endpoint
   );
+
+  const catalogEntry = lookupCatalogModel(effectiveModel) || lookupCatalogModel(resolvedConfig.model);
+  const maxScoreLevels = catalogEntry?.maxScoreLevels ?? (protocol === 'openai_decisions' ? 10 : 255);
+  for (const [qId, q] of Object.entries(normalized.questions)) {
+    if (q.type === 'score' && q.criteria.length > maxScoreLevels) {
+      const err = new Error(
+        `Score question [${qId}] has ${q.criteria.length} levels, exceeding limit ${maxScoreLevels} for model ${effectiveModel}.`
+      );
+      err.code = 'DECISION_UNSUPPORTED_SCORE_LEVELS';
+      throw err;
+    }
+  }
 
   const headers = { 'Content-Type': 'application/json' };
   if (resolvedConfig.apiKey) {

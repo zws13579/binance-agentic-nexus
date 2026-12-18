@@ -440,3 +440,94 @@ test('Round 12 audit regression: overrides.model precedence, malformed baseUrl, 
   assert.equal(cfAlias.endpoint, 'https://api.cloudflare.com/client/v4/accounts/acc-999/ai/run/@cf/cloudflare/clef');
   assert.equal(cfAlias.effectiveModel, '@cf/cloudflare/clef');
 });
+
+test('Copilot review regression: alias provider inference, DECISION_PROVIDER=auto key lookup, and maxScoreLevels enforcement', async () => {
+  // 1. Bare aliases from MODEL_CATALOG resolve provider/endpoint cleanly (no DECISION_NOT_CONFIGURED)
+  const glideCfg = resolveDecisionConfig({
+    DECISION_API_KEY: 'offline-openrouter-key',
+    DECISION_MODEL: 'glide-v1.3'
+  });
+  assert.equal(glideCfg.enabled, true);
+  assert.equal(glideCfg.provider, 'openrouter');
+  assert.equal(glideCfg.protocol, 'decisions_map');
+  assert.equal(glideCfg.endpoint, 'https://openrouter.ai/api/v1/decisions');
+  assert.equal(glideCfg.effectiveModel, 'fastino/glide-v1.3');
+  const glideReq = buildAdapterRequest(
+    validateAndNormalizePayload({ state: 'BTC', questions: { ok: { type: 'noul', instructions: 'Ok?' } } }),
+    glideCfg
+  );
+  assert.equal(glideReq.body.model, 'fastino/glide-v1.3');
+
+  const bareNemotronCfg = resolveDecisionConfig({
+    DECISION_API_KEY: 'offline-nvidia-key',
+    DECISION_MODEL: 'nemotron-3.5-decision-8b'
+  });
+  assert.equal(bareNemotronCfg.enabled, true);
+  assert.equal(bareNemotronCfg.provider, 'nvidia');
+  assert.equal(bareNemotronCfg.protocol, 'nvidia_nim');
+  assert.equal(bareNemotronCfg.endpoint, 'https://integrate.api.nvidia.com/v1/systemone');
+  assert.equal(bareNemotronCfg.effectiveModel, 'nvidia/nemotron-3.5-decision-8b');
+
+  // 2. DECISION_PROVIDER=auto picks up provider-specific key from .env (and stays isolated from process.env)
+  const autoGemini = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_MODEL: 'models/gemini-decision-2',
+    GEMINI_API_KEY: 'offline-gemini-key'
+  });
+  assert.equal(autoGemini.enabled, true);
+  assert.equal(autoGemini.provider, 'gemini');
+  assert.equal(autoGemini.apiKey, 'offline-gemini-key');
+
+  const autoOpenAI = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_MODEL: 'gpt-6-luna',
+    OPENAI_API_KEY: 'offline-openai-key'
+  });
+  assert.equal(autoOpenAI.enabled, true);
+  assert.equal(autoOpenAI.provider, 'openai');
+  assert.equal(autoOpenAI.apiKey, 'offline-openai-key');
+
+  const procOnlyGemini = resolveDecisionConfig(
+    { DECISION_PROVIDER: 'auto', DECISION_MODEL: 'models/gemini-decision-2' },
+    { GEMINI_API_KEY: 'offline-leaked-process-key' }
+  );
+  assert.equal(procOnlyGemini.enabled, false);
+  assert.equal(procOnlyGemini.apiKey, '');
+
+  // 3. Enforce per-model maxScoreLevels before fetchImpl
+  const elevenLevels = Array.from({ length: 11 }, (_, i) => `Level ${i}`);
+  const elevenNorm = validateAndNormalizePayload({
+    state: 'BTC',
+    questions: { risk: { type: 'score', instructions: 'Rate risk', criteria: elevenLevels } }
+  });
+
+  for (const [m, p] of [
+    ['gpt-6-luna', 'openai'],
+    ['nvidia/nemotron-3.5-decision-8b', 'nvidia'],
+    ['openrouter/liquid/d1.3-ultra', 'openrouter'],
+    ['glide-v1.3', 'openrouter']
+  ]) {
+    assert.throws(
+      () => buildAdapterRequest(elevenNorm, resolveDecisionConfig({ DECISION_API_KEY: 'offline-k', DECISION_MODEL: m, DECISION_PROVIDER: p })),
+      err => err.code === 'DECISION_UNSUPPORTED_SCORE_LEVELS',
+      `expected DECISION_UNSUPPORTED_SCORE_LEVELS for ${m}`
+    );
+    await assert.rejects(
+      evaluateDecision({
+        state: 'BTC',
+        questions: { risk: { type: 'score', instructions: 'Rate risk', criteria: elevenLevels } },
+        runtimeConfig: { enabled: true, apiKey: 'offline-k', model: m, provider: p },
+        fetchImpl: async () => assert.fail(`must reject 11 score levels before fetch for ${m}`)
+      }),
+      err => err.code === 'DECISION_UNSUPPORTED_SCORE_LEVELS'
+    );
+  }
+
+  for (const m of ['models/gemini-decision-2', '@cf/cloudflare/clef']) {
+    const req = buildAdapterRequest(
+      elevenNorm,
+      resolveDecisionConfig({ DECISION_BASE_URL: 'http://127.0.0.1:3425', DECISION_MODEL: m })
+    );
+    assert.equal(req.body.questions.risk.criteria.length, 11);
+  }
+});

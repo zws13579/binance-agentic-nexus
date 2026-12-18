@@ -140,9 +140,10 @@ function scrub(value) {
   if (Array.isArray(value)) return value.map(scrub);
   if (!object(value)) return value;
   const filtered = {};
-  const blocked = /^(?:agentAssessment|decisionAssessment|jevAssessment|allowed|permissions|riskLimits|executionChecks|tradePlan|direction|setupType|confidence|recommendation|apiKey|secret|token|authorization)$/i;
+  const blockedControl = /^(?:agentAssessment|decisionAssessment|jevAssessment|allowed|permissions|riskLimits|executionChecks|tradePlan|direction|setupType|confidence|recommendation)$/i;
+  const blockedCredential = /^(?:apiKey|secret|token|authorization)$|(?:api[_-]?key|secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|session[_-]?token|id[_-]?token|csrf[_-]?token|private[_-]?key|access[_-]?key|password|passwd|credential|authorization|cookie|x[_-]?(?:api|goog|mbx)[_-]?key)/i;
   for (const [key, entry] of Object.entries(value)) {
-    if (!blocked.test(key)) filtered[key] = scrub(entry);
+    if (!blockedControl.test(key) && !blockedCredential.test(key)) filtered[key] = scrub(entry);
   }
   return filtered;
 }
