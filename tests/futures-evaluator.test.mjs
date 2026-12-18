@@ -532,7 +532,8 @@ test('futures evaluator scrubs WIF/extended private keys and flat agent/permissi
 });
 
 test('futures evaluator handles cyclic evidence, prototype keys, session/jwt creds, baseUrl config, and provider=mock', async () => {
-  const cyclic = { source: 'cyclic-feed', session_id: 'offline-sess-1', jwt: 'offline-jwt-1', oauth_token: 'offline-oauth-1', auth_header: 'offline-ah-1', encryption_key: 'offline-enc-1', wallet_key: 'offline-wk-1' };
+  const sharedSlice = { venue: 'binance', spreadBps: 1.5 };
+  const cyclic = { source: 'cyclic-feed', legA: sharedSlice, legB: sharedSlice, session_id: 'offline-sess-1', jwt: 'offline-jwt-1', oauth_token: 'offline-oauth-1', auth_header: 'offline-ah-1', encryption_key: 'offline-enc-1', wallet_key: 'offline-wk-1' };
   cyclic.self = cyclic;
   Object.defineProperty(cyclic, '__proto__', { value: { polluted: true }, enumerable: true, configurable: true });
 
@@ -541,6 +542,8 @@ test('futures evaluator handles cyclic evidence, prototype keys, session/jwt cre
     { observedAt: iso(FIXED_NOW - 1000), facts: makeValidInput({ evidence: [cyclic] }) }
   );
   assert.equal(payload.state.evidence[0].source, 'cyclic-feed');
+  assert.deepEqual(payload.state.evidence[0].legA, { venue: 'binance', spreadBps: 1.5 });
+  assert.deepEqual(payload.state.evidence[0].legB, { venue: 'binance', spreadBps: 1.5 });
   assert.equal(payload.state.evidence[0].self, '[Circular]');
   assert.equal(Object.hasOwn(payload.state.evidence[0], '__proto__'), false);
   assert.doesNotMatch(JSON.stringify(payload.state), /offline-(?:sess|jwt|oauth|ah|enc|wk)-1/);

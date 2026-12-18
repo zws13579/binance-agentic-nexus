@@ -654,8 +654,9 @@ test('evaluateOpportunity handles disabled config, auto outage fallback, mock re
   assert.equal(topLevelMockBlocked.success, false);
   assert.equal(topLevelMockBlocked.status, 'mock_blocked');
 
-  // Self-audit regression: recursive credential/control scrubbing & runtimeConfig.baseUrl enablement
+  // Self-audit regression: recursive credential/control scrubbing, shared non-cyclic refs & runtimeConfig.baseUrl enablement
   let scrubbedState = null;
+  const sharedContext = { venue: 'polymarket', depthUsd: 2500 };
   const baseUrlEnabledState = {
     ...mkState('A', 0.4, 'enter', 0.62),
     api_key: 'offline-pq-1',
@@ -663,10 +664,19 @@ test('evaluateOpportunity handles disabled config, auto outage fallback, mock re
     wif: 'offline-pq-3',
     canTrade: true,
     risk_limits: { maxBetUsd: 999 },
+    contextA: sharedContext,
+    contextB: sharedContext,
     sentiment: {
       polarScore: 0.4,
       walletSeed: 'offline-pq-4',
-      agent_action: 'enter'
+      agent_action: 'enter',
+      action: 'enter',
+      confidence: 0.99,
+      verdict: 'BUY',
+      direction: 'LONG',
+      recommendation: 'execute_plus_ev',
+      bias: 'bullish',
+      stance: 'aggressive'
     }
   };
   const baseUrlRes = await evaluateOpportunity(baseUrlEnabledState, {
@@ -688,6 +698,8 @@ test('evaluateOpportunity handles disabled config, auto outage fallback, mock re
   assert.equal(baseUrlRes.success, true);
   assert.equal(baseUrlRes.evaluation.provider, 'decision');
   assert.equal(scrubbedState.tokenId, 'tok-A');
+  assert.deepEqual(scrubbedState.contextA, { venue: 'polymarket', depthUsd: 2500 });
+  assert.deepEqual(scrubbedState.contextB, { venue: 'polymarket', depthUsd: 2500 });
   assert.equal(scrubbedState.sentiment.polarScore, 0.4);
   assert.equal(scrubbedState.api_key, undefined);
   assert.equal(scrubbedState.mnemonic, undefined);
@@ -695,6 +707,8 @@ test('evaluateOpportunity handles disabled config, auto outage fallback, mock re
   assert.equal(scrubbedState.canTrade, undefined);
   assert.equal(scrubbedState.risk_limits, undefined);
   assert.equal(scrubbedState.sentiment.walletSeed, undefined);
-  assert.equal(scrubbedState.sentiment.agent_action, undefined);
+  for (const k of ['agent_action', 'action', 'confidence', 'verdict', 'direction', 'recommendation', 'bias', 'stance']) {
+    assert.equal(scrubbedState.sentiment[k], undefined, `expected sentiment.${k} to be scrubbed`);
+  }
   assert.doesNotMatch(JSON.stringify(scrubbedState), /offline-pq-/);
 });

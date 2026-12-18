@@ -11,7 +11,8 @@ import {
   buildAdapterRequest,
   normalizeAdapterResponse,
   mockEvaluate,
-  evaluateDecision
+  evaluateDecision,
+  parseCliArgs
 } from './decision_client.mjs';
 
 const sampleQuestions = {
@@ -1191,7 +1192,7 @@ test('Self-audit 10-point hardening regression: URL creds, protocol conflict, pr
     err => err.code === 'DECISION_API_RESPONSE_INVALID'
   );
 
-  // 9. Usage sanitization guards negative cost and malformed token counts
+  // 9. Invalid/negative usage tokens must report null tokens and unknown cost (not coerce to 0)
   const cleanCost = normalizeAdapterResponse(
     {
       answers: { stance: { type: 'choice', choice: 'A', probabilities: { A: 0.7, B: 0.3 } } },
@@ -1200,8 +1201,144 @@ test('Self-audit 10-point hardening regression: URL creds, protocol conflict, pr
     normChoice,
     { provider: 'openai', protocol: 'openai_decisions', model: 'gpt-6-luna' }
   );
-  assert.equal(cleanCost.usage.input_tokens, 0);
-  assert.equal(cleanCost.usage.output_tokens, 0);
-  assert.equal(cleanCost.metrics.costUsd, 0);
-  assert.equal(cleanCost.metrics.costSource, 'catalog_estimate');
+  assert.equal(cleanCost.usage.input_tokens, null);
+  assert.equal(cleanCost.usage.output_tokens, null);
+  assert.equal(cleanCost.metrics.costUsd, null);
+  assert.equal(cleanCost.metrics.costSource, 'unknown');
+
+  const zeroCost = normalizeAdapterResponse(
+    {
+      answers: { stance: { type: 'choice', choice: 'A', probabilities: { A: 0.7, B: 0.3 } } },
+      usage: { input_tokens: 0, output_tokens: 0 }
+    },
+    normChoice,
+    { provider: 'openai', protocol: 'openai_decisions', model: 'gpt-6-luna' }
+  );
+  assert.equal(zeroCost.usage.input_tokens, 0);
+  assert.equal(zeroCost.usage.output_tokens, 0);
+  assert.equal(zeroCost.metrics.costUsd, 0);
+  assert.equal(zeroCost.metrics.costSource, 'catalog_estimate');
+});
+
+test('10-item review regression: typed blocks, __proto__ keys, duplicate array names, positional/expected score, NVIDIA /v1/decisions baseUrl & strict CLI', () => {
+  // #1: Reject empty or content-less typed instruction blocks; accept valid typed blocks
+  for (const badInst of [
+    { type: '' },
+    { type: 'text' },
+    { type: 'text', text: '   ' },
+    { type: 'image' },
+    [{ type: '' }],
+    [{ type: 'text', text: '' }],
+    [{ type: 'text', text: 'Look' }, { type: 'image' }]
+  ]) {
+    assert.throws(
+      () => validateAndNormalizePayload({ state: 'BTC', questions: { q: { type: 'noul', instructions: badInst } } }),
+      /missing instructions/i
+    );
+  }
+  const okTypedObj = validateAndNormalizePayload({
+    state: 'BTC',
+    questions: { q: { type: 'noul', instructions: { type: 'text', text: 'Valid prompt' } } }
+  });
+  assert.equal(okTypedObj.questions.q.instructions.text, 'Valid prompt');
+  const okTypedArr = validateAndNormalizePayload({
+    state: 'BTC',
+    questions: { q: { type: 'noul', instructions: [{ type: 'image', uri: 'https://example.com/a.png' }] } }
+  });
+  assert.equal(okTypedArr.questions.q.instructions.length, 1);
+
+  // #2: Preserve __proto__ as an own property in choice criteria and question IDs without mutating prototypes
+  const protoChoicePayload = validateAndNormalizePayload({
+    state: 'BTC',
+    questions: [
+      {
+        name: '__proto__',
+        type: 'choice',
+        instructions: 'Pick',
+        choices: ['__proto__', 'normal']
+      }
+    ]
+  });
+  assert.equal(Object.hasOwn(protoChoicePayload.questions, '__proto__'), true);
+  assert.equal(Object.getPrototypeOf(protoChoicePayload.questions), Object.prototype);
+  assert.equal(Object.hasOwn(protoChoicePayload.questions['__proto__'].criteria, '__proto__'), true);
+  assert.equal(protoChoicePayload.questions['__proto__'].criteria['__proto__'], '__proto__');
+
+  // #3: Reject duplicate question names in array-style questions
+  assert.throws(
+    () =>
+      validateAndNormalizePayload({
+        state: 'BTC',
+        questions: [
+          { name: 'dup', type: 'noul', instructions: 'First?' },
+          { name: 'dup', type: 'noul', instructions: 'Second?' }
+        ]
+      }),
+    /duplicate question name "dup"/i
+  );
+
+  // #4 & #5: Positional score arrays work; inconsistent score vs expected score and mixed arrays are rejected
+  const normScore = validateAndNormalizePayload({
+    state: 'BTC',
+    questions: { risk: { type: 'score', instructions: 'Rate risk', criteria: ['Low', 'Med', 'High'] } }
+  });
+  const positionalNumScore = normalizeAdapterResponse(
+    { answers: { risk: { type: 'score', score: 1.0, probabilities: [0.2, 0.6, 0.2] } } },
+    normScore,
+    { provider: 'magpie', protocol: 'decisions_map', model: '@cf/cloudflare/clef' }
+  );
+  assert.equal(positionalNumScore.answers.risk.score, 1.0);
+  assert.equal(positionalNumScore.answers.risk.probabilities['1'], 0.6);
+
+  const positionalObjScore = normalizeAdapterResponse(
+    { answers: { risk: { type: 'score', score: 1.0, probabilities: [{ probability: 0.2 }, { probability: 0.6 }, { probability: 0.2 }] } } },
+    normScore,
+    { provider: 'openai', protocol: 'openai_decisions', model: 'gpt-6-luna' }
+  );
+  assert.equal(positionalObjScore.answers.risk.probabilities['2'], 0.2);
+
+  assert.throws(
+    () =>
+      normalizeAdapterResponse(
+        { answers: { risk: { type: 'score', score: 1.0, probabilities: [{ label: '0', probability: 0.2 }, { probability: 0.6 }, { label: '2', probability: 0.2 }] } } },
+        normScore,
+        { provider: 'openai', protocol: 'openai_decisions', model: 'gpt-6-luna' }
+      ),
+    err => err.code === 'DECISION_API_RESPONSE_INVALID'
+  );
+
+  assert.throws(
+    () =>
+      normalizeAdapterResponse(
+        { answers: { risk: { type: 'score', score: 2.0, probabilities: { '0': 1.0, '1': 0, '2': 0 } } } },
+        normScore,
+        { provider: 'magpie', protocol: 'decisions_map', model: '@cf/cloudflare/clef' }
+      ),
+    err => err.code === 'DECISION_API_RESPONSE_INVALID'
+  );
+
+  // #6: NVIDIA /v1/decisions via DECISION_BASE_URL routes cleanly as openai_decisions without appending /systemone
+  const nvDecisionsBase = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_BASE_URL: 'https://integrate.api.nvidia.com/v1/decisions',
+    DECISION_MODEL: 'nemotron-3.5-decision-8b',
+    NVIDIA_API_KEY: 'offline-nv-key'
+  });
+  assert.equal(nvDecisionsBase.endpoint, 'https://integrate.api.nvidia.com/v1/decisions');
+  assert.equal(nvDecisionsBase.protocol, 'openai_decisions');
+  assert.equal(nvDecisionsBase.effectiveModel, 'nvidia/nemotron-3.5-decision-8b');
+  assert.equal(buildAdapterRequest(normScore, nvDecisionsBase).body.model, 'nvidia/nemotron-3.5-decision-8b');
+
+  // #10: Strict CLI parser rejects duplicates and typos while accepting valid flags
+  assert.throws(() => parseCliArgs(['--model', 'a', '--model', 'b']), /Duplicate flag/i);
+  assert.throws(() => parseCliArgs(['--instructions', 'a', '--question', 'b']), /Duplicate flag/i);
+  assert.throws(() => parseCliArgs(['--modle', 'a']), /Unsupported flag/i);
+  assert.throws(() => parseCliArgs(['--model', '--state', 'BTC']), /Missing value/i);
+  assert.throws(() => parseCliArgs(['unknown-cmd']), /Unexpected argument/i);
+
+  const okCli = parseCliArgs(['--model', 'gpt-6-luna', '--account-id', 'acc-1', '--mock', 'test']);
+  assert.equal(okCli.command, 'test');
+  assert.equal(okCli.values['--model'], 'gpt-6-luna');
+  assert.equal(okCli.values['--account-id'], 'acc-1');
+  assert.equal(okCli.flags.has('--mock'), true);
 });

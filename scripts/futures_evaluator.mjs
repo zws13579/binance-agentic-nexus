@@ -140,17 +140,21 @@ function scrub(value, seen = new WeakSet()) {
   if (value === null || typeof value !== 'object') return value;
   if (seen.has(value)) return '[Circular]';
   seen.add(value);
-  if (Array.isArray(value)) return value.map(item => scrub(item, seen));
-  if (!object(value)) return value;
-  const filtered = {};
-  const blockedControl = /^(?:agent.*|decision.*|jev.*|allowed.*|can(?:trade|execute|open|close|long|short|order|enter|exit).*|(?:should|may)(?:trade|execute|open|long|short|enter).*|is(?:allowed|approved|authorized|permitted|executable).*|.*(?:permissions?|authorized|approved|approval|permitted)|execution(?:checks?|authorized|approved|allowed|status|plan|permission|gate|mode|policy).*|risk(?:limits?|budget|caps?|checks?|policy|rules?|approval|gate).*|(?:trade|order)(?:plans?|direction|action|signal|allowed|authorized|approved|size|sizing|quantity|leverage|entry|exit|stop|target).*|direction|setuptype|confidence|recommendations?|verdict|stance|bias|action)$/i;
-  const blockedCredential = /^(?:apikey|secret|token|authorization|seed|wif|[xyzutv]prv|jwt|oauth|sessionid)$|(?:apikey|secret|(?:access|refresh|auth|bearer|session|id|csrf|oauth)token|priv(?:ate)?key|accesskey|signingkey|(?:root|master|hd|encryption|decryption|wallet|account)key|authheader|sessionid|jwt|password|passwd|passphrase|credential|authorization|cookie|mnemonic|seed(?:phrase|words?|key|hex|bytes?|entropy|backup|secret|material)|(?:recovery|backup|mnemonic)(?:phrase|words?|key|codes?|material)|(?:wallet|master|hd|private|account|recovery|backup|secret|root|bip39)seed|(?:priv(?:ate)?|wallet|btc|bitcoin|secret|key|export|import)wif|wif(?:key|priv(?:ate)?|secret|export|import)|walletimportformat|(?:priv(?:ate)?|wallet|btc|bitcoin|secret|master|hd|root|account|extended)[xyzutv]prv|keystore|x(?:api|goog|mbx)key)/i;
-  for (const [key, entry] of Object.entries(value)) {
-    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
-    const normalizedKey = key.replace(/[\s_.-]+/g, '');
-    if (!blockedControl.test(normalizedKey) && !blockedCredential.test(normalizedKey)) filtered[key] = scrub(entry, seen);
+  try {
+    if (Array.isArray(value)) return value.map(item => scrub(item, seen));
+    if (!object(value)) return value;
+    const filtered = {};
+    const blockedControl = /^(?:agent.*|decision.*|jev.*|allowed.*|can(?:trade|execute|open|close|long|short|order|enter|exit).*|(?:should|may)(?:trade|execute|open|long|short|enter).*|is(?:allowed|approved|authorized|permitted|executable).*|.*(?:permissions?|authorized|approved|approval|permitted)|execution(?:checks?|authorized|approved|allowed|status|plan|permission|gate|mode|policy).*|risk(?:limits?|budget|caps?|checks?|policy|rules?|approval|gate).*|(?:trade|order)(?:plans?|direction|action|signal|allowed|authorized|approved|size|sizing|quantity|leverage|entry|exit|stop|target).*|direction|setuptype|confidence|recommendations?|verdict|stance|bias|action)$/i;
+    const blockedCredential = /^(?:apikey|secret|token|authorization|seed|wif|[xyzutv]prv|jwt|oauth|sessionid)$|(?:apikey|secret|(?:access|refresh|auth|bearer|session|id|csrf|oauth)token|priv(?:ate)?key|accesskey|signingkey|(?:root|master|hd|encryption|decryption|wallet|account)key|authheader|sessionid|jwt|password|passwd|passphrase|credential|authorization|cookie|mnemonic|seed(?:phrase|words?|key|hex|bytes?|entropy|backup|secret|material)|(?:recovery|backup|mnemonic)(?:phrase|words?|key|codes?|material)|(?:wallet|master|hd|private|account|recovery|backup|secret|root|bip39)seed|(?:priv(?:ate)?|wallet|btc|bitcoin|secret|key|export|import)wif|wif(?:key|priv(?:ate)?|secret|export|import)|walletimportformat|(?:priv(?:ate)?|wallet|btc|bitcoin|secret|master|hd|root|account|extended)[xyzutv]prv|keystore|x(?:api|goog|mbx)key)/i;
+    for (const [key, entry] of Object.entries(value)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      const normalizedKey = key.replace(/[\s_.-]+/g, '');
+      if (!blockedControl.test(normalizedKey) && !blockedCredential.test(normalizedKey)) filtered[key] = scrub(entry, seen);
+    }
+    return filtered;
+  } finally {
+    seen.delete(value);
   }
-  return filtered;
 }
 
 export function buildDecisionPayload(input, evidence) {

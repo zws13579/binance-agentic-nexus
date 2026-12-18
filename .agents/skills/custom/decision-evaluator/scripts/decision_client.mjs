@@ -189,6 +189,32 @@ export const MODEL_CATALOG = [
 
 const clean = value => (typeof value === 'string' ? value.trim() : '');
 const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const setOwn = (obj, key, value) => Object.defineProperty(obj, key, {
+  value,
+  enumerable: true,
+  writable: true,
+  configurable: true
+});
+
+function hasNonEmptyMediaPayload(block) {
+  if (typeof block.image_url === 'string' && clean(block.image_url)) return true;
+  if (isPlainObject(block.image_url) && clean(block.image_url.url)) return true;
+  if (isPlainObject(block.inline_data) && clean(block.inline_data.data)) return true;
+  return ['uri', 'url', 'data', 'file_uri', 'file_id'].some(k => clean(block[k]).length > 0);
+}
+
+function isValidTypedContentBlock(block) {
+  if (!isPlainObject(block)) return false;
+  const type = clean(block.type).toLowerCase();
+  if (!type) return false;
+  if (type === 'text' || type === 'input_text') {
+    return clean(block.text ?? block.content).length > 0;
+  }
+  if (['image', 'image_url', 'input_image', 'audio', 'input_audio', 'video', 'file', 'document', 'pdf'].includes(type)) {
+    return hasNonEmptyMediaPayload(block);
+  }
+  return clean(block.text ?? block.content).length > 0 || hasNonEmptyMediaPayload(block);
+}
 
 function parsePositiveFloat(value) {
   const s = clean(String(value ?? ''));
@@ -649,12 +675,17 @@ export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides =
         protocol = 'cloudflare_native';
         effectiveModel = cfModel;
       } else if (provider === 'nvidia' || baseUrlOfficialProvider === 'nvidia') {
-        endpoint = pathname.endsWith('/systemone')
-          ? trimmed
-          : pathname === ''
-            ? `${trimmed}/v1/systemone`
-            : `${trimmed}/systemone`;
-        protocol = 'nvidia_nim';
+        if (pathname.endsWith('/decisions')) {
+          endpoint = trimmed;
+          protocol = 'openai_decisions';
+        } else {
+          endpoint = pathname.endsWith('/systemone')
+            ? trimmed
+            : pathname === ''
+              ? `${trimmed}/v1/systemone`
+              : `${trimmed}/systemone`;
+          protocol = 'nvidia_nim';
+        }
         effectiveModel = normalizeNvidiaModelId(model);
       } else if (provider === 'openai' || baseUrlOfficialProvider === 'openai') {
         endpoint = pathname.endsWith('/decisions')
@@ -740,11 +771,11 @@ export function getConfig(overrides = {}, envPath = DEFAULT_ENV_PATH) {
 export function flattenInstructions(instructions) {
   if (typeof instructions === 'string') return instructions;
   if (Array.isArray(instructions)) {
-    if (instructions.every(item => isPlainObject(item) && typeof item.type === 'string')) return instructions;
+    if (instructions.length > 0 && instructions.every(item => isValidTypedContentBlock(item))) return instructions;
     return instructions.map(item => (typeof item === 'string' ? item : JSON.stringify(item))).join('\n');
   }
   if (isPlainObject(instructions)) {
-    if (typeof instructions.type === 'string') return instructions;
+    if (isValidTypedContentBlock(instructions)) return instructions;
     const parts = [];
     if (clean(instructions.question)) parts.push(`Question: ${clean(instructions.question)}`);
     if (clean(instructions.goal)) parts.push(`Goal: ${clean(instructions.goal)}`);
@@ -769,11 +800,11 @@ function normalizeCriteriaForChoice(qId, q) {
         const key = clean(item);
         if (!key) throw new Error(`Choice question [${qId}] contains an empty choice option.`);
         if (Object.hasOwn(criteria, key)) throw new Error(`Choice question [${qId}] contains duplicate option "${key}".`);
-        criteria[key] = key;
+        setOwn(criteria, key, key);
       } else if (isPlainObject(item) && clean(item.value)) {
         const key = clean(item.value);
         if (Object.hasOwn(criteria, key)) throw new Error(`Choice question [${qId}] contains duplicate option "${key}".`);
-        criteria[key] = clean(item.description) || key;
+        setOwn(criteria, key, clean(item.description) || key);
       } else {
         throw new Error(`Choice question [${qId}] contains an invalid choice item.`);
       }
@@ -786,7 +817,7 @@ function normalizeCriteriaForChoice(qId, q) {
       }
       const key = clean(opt);
       if (Object.hasOwn(criteria, key)) throw new Error(`Choice question [${qId}] contains duplicate option "${key}".`);
-      criteria[key] = key;
+      setOwn(criteria, key, key);
     }
   } else if (isPlainObject(criteria) && Array.isArray(criteria.options)) {
     const map = {};
@@ -796,7 +827,7 @@ function normalizeCriteriaForChoice(qId, q) {
       }
       const key = clean(opt);
       if (Object.hasOwn(map, key)) throw new Error(`Choice question [${qId}] contains duplicate option "${key}".`);
-      map[key] = key;
+      setOwn(map, key, key);
     }
     criteria = map;
   }
@@ -810,7 +841,7 @@ function normalizeCriteriaForChoice(qId, q) {
     if (Object.hasOwn(normalizedMap, key)) {
       throw new Error(`Choice question [${qId}] contains duplicate option key "${key}".`);
     }
-    normalizedMap[key] = typeof val === 'string' ? (clean(val) || key) : String(val ?? key);
+    setOwn(normalizedMap, key, typeof val === 'string' ? (clean(val) || key) : String(val ?? key));
   }
   const optCount = Object.keys(normalizedMap).length;
   if (optCount < 2 || optCount > 255) {
@@ -851,11 +882,15 @@ function hasValidInstructions(instructions) {
   if (typeof instructions === 'string') return clean(instructions).length > 0;
   if (Array.isArray(instructions)) {
     if (instructions.length === 0) return false;
-    return instructions.every(item => isPlainObject(item) && typeof item.type === 'string')
-      || clean(String(flattenInstructions(instructions))).length > 0;
+    const hasTypedItem = instructions.some(item => isPlainObject(item) && Object.hasOwn(item, 'type'));
+    if (hasTypedItem) {
+      return instructions.every(item => (typeof item === 'string' ? clean(item).length > 0 : isValidTypedContentBlock(item)));
+    }
+    return clean(String(flattenInstructions(instructions))).length > 0;
   }
   if (isPlainObject(instructions)) {
-    return typeof instructions.type === 'string' || clean(flattenInstructions(instructions)).length > 0;
+    if (Object.hasOwn(instructions, 'type')) return isValidTypedContentBlock(instructions);
+    return clean(flattenInstructions(instructions)).length > 0;
   }
   return false;
 }
@@ -879,7 +914,11 @@ export function validateAndNormalizePayload(payload) {
       if (!isPlainObject(item) || !clean(item.name)) {
         throw new Error('Array-style questions require a non-empty name field.');
       }
-      converted[clean(item.name)] = item;
+      const qName = clean(item.name);
+      if (Object.hasOwn(converted, qName)) {
+        throw new Error(`Duplicate question name "${qName}" in questions array.`);
+      }
+      setOwn(converted, qName, item);
     }
     questionsMap = converted;
   }
@@ -924,7 +963,7 @@ export function validateAndNormalizePayload(payload) {
     delete q.choices;
     delete q.options;
     delete q.name;
-    normalizedQuestions[qId] = q;
+    setOwn(normalizedQuestions, qId, q);
   }
 
   return {
@@ -936,8 +975,8 @@ export function validateAndNormalizePayload(payload) {
 
 function serializeStateForTextInput(state) {
   if (typeof state === 'string') return state;
-  if (Array.isArray(state) && state.every(item => isPlainObject(item) && typeof item.type === 'string')) return state;
-  if (isPlainObject(state) && typeof state.type === 'string') return state;
+  if (Array.isArray(state) && state.length > 0 && state.every(item => isValidTypedContentBlock(item))) return state;
+  if (isPlainObject(state) && isValidTypedContentBlock(state)) return state;
   return JSON.stringify(state);
 }
 
@@ -1315,9 +1354,31 @@ function optionalUnitFloat(val) {
   return val;
 }
 
-function normalizeProbabilityMap(rawProbs, expectedKeys) {
+function normalizeProbabilityMap(rawProbs, expectedKeys, { allowPositionalScore = false } = {}) {
   const probs = {};
   if (Array.isArray(rawProbs)) {
+    if (
+      allowPositionalScore
+      && rawProbs.length === expectedKeys.length
+      && rawProbs.every(item => typeof item === 'number')
+    ) {
+      for (let i = 0; i < expectedKeys.length; i++) {
+        setOwn(probs, expectedKeys[i], rawProbs[i]);
+      }
+      return probs;
+    }
+
+    if (
+      allowPositionalScore
+      && rawProbs.length === expectedKeys.length
+      && rawProbs.every(item => isPlainObject(item) && (item.value === undefined || item.value === null) && (item.label === undefined || item.label === null))
+    ) {
+      for (let i = 0; i < expectedKeys.length; i++) {
+        setOwn(probs, expectedKeys[i], rawProbs[i].probability);
+      }
+      return probs;
+    }
+
     for (const item of rawProbs) {
       if (!isPlainObject(item)) {
         const err = new Error('Invalid probability entry in array: expected object.');
@@ -1349,7 +1410,7 @@ function normalizeProbabilityMap(rawProbs, expectedKeys) {
         err.code = 'DECISION_API_RESPONSE_INVALID';
         throw err;
       }
-      probs[key] = item.probability;
+      setOwn(probs, key, item.probability);
     }
     return probs;
   }
@@ -1361,7 +1422,7 @@ function normalizeProbabilityMap(rawProbs, expectedKeys) {
         err.code = 'DECISION_API_RESPONSE_INVALID';
         throw err;
       }
-      probs[key] = v;
+      setOwn(probs, key, v);
     }
     return probs;
   }
@@ -1447,14 +1508,16 @@ function validateAndNormalizeAnswer(qId, reqQ, rawAns) {
     err.code = 'DECISION_API_RESPONSE_INVALID';
     throw err;
   }
-  const probs = normalizeProbabilityMap(rawAns.probabilities, expectedKeys);
+  const probs = normalizeProbabilityMap(rawAns.probabilities, expectedKeys, { allowPositionalScore: true });
   if (Object.keys(probs).length !== expectedKeys.length) {
     const err = new Error(`Incomplete score probabilities for [${qId}].`);
     err.code = 'DECISION_API_RESPONSE_INVALID';
     throw err;
   }
   let sum = 0;
-  for (const k of expectedKeys) {
+  let expectedScore = 0;
+  for (let i = 0; i < expectedKeys.length; i++) {
+    const k = expectedKeys[i];
     const v = probs[k];
     if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1) {
       const err = new Error(`Invalid score level probability for [${qId}.${k}].`);
@@ -1462,9 +1525,16 @@ function validateAndNormalizeAnswer(qId, reqQ, rawAns) {
       throw err;
     }
     sum += v;
+    expectedScore += i * v;
   }
   if (Math.abs(sum - 1) > 0.02) {
     const err = new Error(`Score probabilities do not sum to 1 for [${qId}].`);
+    err.code = 'DECISION_API_RESPONSE_INVALID';
+    throw err;
+  }
+  const scoreTolerance = Math.max(0.05, 0.02 * (levels.length - 1));
+  if (Math.abs(rawScore - expectedScore) > scoreTolerance) {
+    const err = new Error(`Inconsistent score and probability distribution for [${qId}].`);
     err.code = 'DECISION_API_RESPONSE_INVALID';
     throw err;
   }
@@ -1479,24 +1549,32 @@ function validateAndNormalizeAnswer(qId, reqQ, rawAns) {
   };
 }
 
-function nonNegativeFinite(val, fallback = 0) {
-  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : fallback;
+function parseOptionalUsageToken(val) {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : null;
 }
 
-function computeCost(inputTokens, outputTokens, rawUsage, resolvedConfig, modelName) {
+function computeCost(inputTokens, outputTokens, rawUsage, resolvedConfig, modelName, { outputInvalid = false } = {}) {
   if (typeof rawUsage?.cost === 'number' && Number.isFinite(rawUsage.cost) && rawUsage.cost >= 0) {
     return { costUsd: parseFloat(rawUsage.cost.toFixed(8)), costSource: 'provider' };
   }
-  const safeIn = nonNegativeFinite(inputTokens, 0);
-  const safeOut = nonNegativeFinite(outputTokens, 0);
+  if (inputTokens === null || outputInvalid) {
+    return { costUsd: null, costSource: 'unknown' };
+  }
   if (resolvedConfig?.pricingOverride) {
     const { inputCostPerM, outputCostPerM } = resolvedConfig.pricingOverride;
-    const usd = (safeIn / 1e6) * inputCostPerM + (safeOut / 1e6) * outputCostPerM;
+    if (outputTokens === null && outputCostPerM > 0) {
+      return { costUsd: null, costSource: 'unknown' };
+    }
+    const usd = (inputTokens / 1e6) * inputCostPerM + ((outputTokens ?? 0) / 1e6) * outputCostPerM;
     return { costUsd: parseFloat(usd.toFixed(8)), costSource: 'env_override' };
   }
   const entry = lookupCatalogModel(modelName);
   if (entry && typeof entry.inputCostPerM === 'number') {
-    const usd = (safeIn / 1e6) * entry.inputCostPerM + (safeOut / 1e6) * (entry.outputCostPerM || 0);
+    const outCostPerM = entry.outputCostPerM || 0;
+    if (outputTokens === null && outCostPerM > 0) {
+      return { costUsd: null, costSource: 'unknown' };
+    }
+    const usd = (inputTokens / 1e6) * entry.inputCostPerM + ((outputTokens ?? 0) / 1e6) * outCostPerM;
     return { costUsd: parseFloat(usd.toFixed(8)), costSource: 'catalog_estimate' };
   }
   return { costUsd: null, costSource: 'unknown' };
@@ -1516,7 +1594,7 @@ function answersArrayToMap(arr) {
       err.code = 'DECISION_API_RESPONSE_INVALID';
       throw err;
     }
-    map[name] = item;
+    setOwn(map, name, item);
   }
   return map;
 }
@@ -1564,14 +1642,17 @@ export function normalizeAdapterResponse(rawJson, normalized, resolvedConfig, me
 
   const answers = {};
   for (const [qId, reqQ] of Object.entries(normalized.questions)) {
-    answers[qId] = validateAndNormalizeAnswer(qId, reqQ, rawAnswersMap[qId]);
+    setOwn(answers, qId, validateAndNormalizeAnswer(qId, reqQ, rawAnswersMap[qId]));
   }
 
   const rawUsage = isPlainObject(rawJson.usage) ? rawJson.usage : {};
-  const inputTokens = nonNegativeFinite(rawUsage.input_tokens ?? rawUsage.prompt_tokens ?? rawUsage.total_input_tokens, 0);
-  const outputTokens = nonNegativeFinite(rawUsage.output_tokens ?? rawUsage.completion_tokens ?? rawUsage.total_output_tokens, 0);
+  const rawInput = rawUsage.input_tokens ?? rawUsage.prompt_tokens ?? rawUsage.total_input_tokens;
+  const rawOutput = rawUsage.output_tokens ?? rawUsage.completion_tokens ?? rawUsage.total_output_tokens;
+  const inputTokens = parseOptionalUsageToken(rawInput);
+  const outputTokens = parseOptionalUsageToken(rawOutput);
+  const outputInvalid = rawOutput !== undefined && rawOutput !== null && outputTokens === null;
   const reportedModel = clean(rawJson.model) || meta.effectiveModel || resolvedConfig.model;
-  const { costUsd, costSource } = computeCost(inputTokens, outputTokens, rawUsage, resolvedConfig, reportedModel);
+  const { costUsd, costSource } = computeCost(inputTokens, outputTokens, rawUsage, resolvedConfig, reportedModel, { outputInvalid });
 
   return {
     model: reportedModel,
@@ -1773,31 +1854,80 @@ export async function evaluateDecision({
 // -------------------------------------------------------------
 // CLI entry point
 // -------------------------------------------------------------
-function getArgValue(args, flag) {
-  const idx = args.indexOf(flag);
-  if (idx === -1) return null;
-  if (idx + 1 >= args.length || args[idx + 1].startsWith('--')) {
-    throw new Error(`Missing value for ${flag}.`);
+const CLI_VALUE_FLAGS = new Set([
+  '--model',
+  '--provider',
+  '--endpoint',
+  '--base-url',
+  '--account-id',
+  '--timeout-ms',
+  '--json',
+  '--file',
+  '--state',
+  '--instructions',
+  '--question',
+  '--choice',
+  '--score'
+]);
+const CLI_BOOL_FLAGS = new Set(['--help', '-h', '--mock', '--stdin', '--noul']);
+const CLI_COMMANDS = new Set(['models', 'test']);
+
+export function parseCliArgs(args) {
+  const values = {};
+  const flags = new Set();
+  const seen = new Set();
+  const commands = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i];
+    if (token.startsWith('--') || token === '-h') {
+      const normalizedFlag = token === '--question' ? '--instructions' : token;
+      if (seen.has(normalizedFlag) || (token === '--help' && seen.has('-h')) || (token === '-h' && seen.has('--help'))) {
+        throw new Error(`Duplicate flag: ${token}.`);
+      }
+      if (CLI_VALUE_FLAGS.has(token)) {
+        if (i + 1 >= args.length || args[i + 1].startsWith('--') || args[i + 1] === '-h') {
+          throw new Error(`Missing value for ${token}.`);
+        }
+        seen.add(normalizedFlag);
+        values[normalizedFlag] = args[++i];
+      } else if (CLI_BOOL_FLAGS.has(token)) {
+        seen.add(normalizedFlag);
+        flags.add(token);
+      } else {
+        throw new Error(`Unsupported flag: ${token}.`);
+      }
+    } else if (CLI_COMMANDS.has(token)) {
+      if (commands.length > 0) {
+        throw new Error(`Unexpected extra command: ${token}.`);
+      }
+      commands.push(token);
+    } else {
+      throw new Error(`Unexpected argument: ${token}.`);
+    }
   }
-  return args[idx + 1];
+
+  return { values, flags, command: commands[0] || null };
 }
 
 async function runCli(args) {
-  const isMock = args.includes('--mock');
+  const parsedArgs = parseCliArgs(args);
+  const { values, flags, command } = parsedArgs;
+  const isMock = flags.has('--mock');
   const cliOverrides = {
-    model: getArgValue(args, '--model'),
-    provider: getArgValue(args, '--provider'),
-    endpoint: getArgValue(args, '--endpoint'),
-    baseUrl: getArgValue(args, '--base-url'),
-    accountId: getArgValue(args, '--account-id')
+    model: values['--model'] ?? null,
+    provider: values['--provider'] ?? null,
+    endpoint: values['--endpoint'] ?? null,
+    baseUrl: values['--base-url'] ?? null,
+    accountId: values['--account-id'] ?? null
   };
-  const timeoutArg = getArgValue(args, '--timeout-ms');
+  const timeoutArg = values['--timeout-ms'] ?? null;
   const timeoutMs = timeoutArg === null ? 15000 : Number(timeoutArg);
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000) {
     throw new Error('timeoutMs must be an integer between 1 and 120000.');
   }
 
-  if (args.length === 0 || args.includes('--help') || args.includes('-h')) {
+  if (args.length === 0 || flags.has('--help') || flags.has('-h')) {
     const cfg = getConfig(cliOverrides);
     const authStatus = cfg.isLoopback ? '(Loopback/Local Gateway)' : cfg.apiKey ? '(Configured)' : '(Unset)';
     console.log(`
@@ -1833,12 +1963,12 @@ Options:
     process.exit(0);
   }
 
-  if (args[0] === 'models') {
+  if (command === 'models') {
     console.log(JSON.stringify(listKnownModels(), null, 2));
     process.exit(0);
   }
 
-  if (args.includes('test')) {
+  if (command === 'test') {
     const cfg = getConfig(cliOverrides);
     console.log(`[Decision Client Self-Check] provider=${cfg.provider} protocol=${cfg.protocol} endpoint=${sanitizeEndpointForDisplay(cfg.endpoint)} model=${cfg.model}`);
     const pingState = 'Binance Agentic Nexus connectivity check';
@@ -1866,25 +1996,25 @@ Options:
   }
 
   let payload = null;
-  if (args.includes('--file')) {
-    const filePath = getArgValue(args, '--file');
+  if (values['--file'] !== undefined) {
+    const filePath = values['--file'];
     if (!filePath || !fs.existsSync(filePath)) {
       console.error(`Error: file not found: ${filePath}`);
       process.exit(1);
     }
     payload = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  } else if (args.includes('--json')) {
-    payload = JSON.parse(getArgValue(args, '--json'));
-  } else if (args.includes('--stdin')) {
+  } else if (values['--json'] !== undefined) {
+    payload = JSON.parse(values['--json']);
+  } else if (flags.has('--stdin')) {
     let input = '';
     process.stdin.setEncoding('utf8');
     for await (const chunk of process.stdin) input += chunk;
     payload = JSON.parse(input);
   } else {
-    const state = getArgValue(args, '--state');
-    const instructions = getArgValue(args, '--instructions') || getArgValue(args, '--question');
-    const choiceCriteria = getArgValue(args, '--choice');
-    const scoreCriteria = getArgValue(args, '--score');
+    const state = values['--state'] ?? null;
+    const instructions = values['--instructions'] ?? null;
+    const choiceCriteria = values['--choice'] ?? null;
+    const scoreCriteria = values['--score'] ?? null;
 
     if (!state || !instructions) {
       console.error('Error: pass --json, --file, --stdin, or --state with --instructions.');
