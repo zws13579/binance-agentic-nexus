@@ -295,10 +295,29 @@ test('futures evaluator scrubs credential key variants from evidence and nested 
         private_key: 'offline-leak-6',
         password: 'offline-leak-7',
         cookie: 'offline-leak-8',
+        mnemonic: 'offline-leak-9',
+        seedPhrase: 'offline-leak-10',
+        seed_phrase: 'offline-leak-11',
+        walletMnemonic: 'offline-leak-12',
+        recoveryPhrase: 'offline-leak-13',
+        passphrase: 'offline-leak-14',
+        walletSeed: 'offline-leak-15',
+        privKey: 'offline-leak-16',
+        keystore: 'offline-leak-17',
+        xprv: 'offline-leak-18',
+        nestedWallet: {
+          mnemonic: 'offline-leak-19',
+          seedPhrase: 'offline-leak-20',
+          seedRound: 'legit-seed-round-note'
+        },
         note: 'Legitimate market observation'
       }
     ]
   });
+
+  const payload = buildDecisionPayload(input, { observedAt: iso(FIXED_NOW - 1000), facts: input });
+  assert.equal(payload.state.evidence[0].nestedWallet.seedRound, 'legit-seed-round-note');
+  assert.doesNotMatch(JSON.stringify(payload.state), /offline-leak-/);
 
   let capturedState = null;
   const out = await evaluateFutures(input, {
@@ -331,8 +350,28 @@ test('futures evaluator scrubs credential key variants from evidence and nested 
   assert.equal(capturedState.orderbook['x-goog-api-key'], undefined);
   assert.equal(capturedState.evidence[0].source, 'exchange-feed');
   assert.equal(capturedState.evidence[0].note, 'Legitimate market observation');
-  for (const key of ['BINANCE_SECRET_KEY', 'refresh_token', 'private_key', 'password', 'cookie']) {
+  assert.equal(capturedState.evidence[0].nestedWallet.seedRound, 'legit-seed-round-note');
+  for (const key of [
+    'BINANCE_SECRET_KEY',
+    'refresh_token',
+    'private_key',
+    'password',
+    'cookie',
+    'mnemonic',
+    'seedPhrase',
+    'seed_phrase',
+    'walletMnemonic',
+    'recoveryPhrase',
+    'passphrase',
+    'walletSeed',
+    'privKey',
+    'keystore',
+    'xprv'
+  ]) {
     assert.equal(capturedState.evidence[0][key], undefined);
+    assert.equal(payload.state.evidence[0][key], undefined);
   }
+  assert.equal(capturedState.evidence[0].nestedWallet.mnemonic, undefined);
+  assert.equal(capturedState.evidence[0].nestedWallet.seedPhrase, undefined);
   assert.doesNotMatch(JSON.stringify(capturedState), /offline-leak-/);
 });

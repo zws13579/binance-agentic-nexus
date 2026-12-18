@@ -244,6 +244,19 @@ function assertSafeEndpointUrl(rawUrl) {
   throw err;
 }
 
+export function lookupExactCatalogModel(modelName) {
+  const raw = clean(modelName);
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  for (const entry of MODEL_CATALOG) {
+    if (entry.id.toLowerCase() === lower) return entry;
+    for (const alias of entry.aliases) {
+      if (alias.toLowerCase() === lower) return entry;
+    }
+  }
+  return null;
+}
+
 export function lookupCatalogModel(modelName) {
   const raw = clean(modelName);
   if (!raw) return null;
@@ -282,6 +295,25 @@ export function listKnownModels() {
     multimodal: entry.multimodal,
     notes: entry.notes
   }));
+}
+
+function inferProviderFromUrl(rawUrl) {
+  const raw = clean(rawUrl);
+  if (!raw) return '';
+  if (isLoopbackUrl(raw)) return 'magpie';
+  try {
+    const u = new URL(raw);
+    const host = u.hostname.toLowerCase();
+    const pathname = u.pathname.toLowerCase();
+    if (host.includes('generativelanguage.googleapis.com') || pathname.includes('/v1beta/decisions')) return 'gemini';
+    if (host.includes('api.openai.com')) return 'openai';
+    if (host.includes('openrouter.ai')) return 'openrouter';
+    if (host.includes('api.cloudflare.com') || pathname.includes('/ai/run/')) return 'cloudflare';
+    if (host.includes('integrate.api.nvidia.com') || pathname.includes('/v1/magpie/native/nvidia/')) return 'nvidia';
+  } catch {
+    // Fall through to model inference for malformed or unknown URLs
+  }
+  return '';
 }
 
 function inferProviderFromModel(model) {
@@ -342,6 +374,38 @@ function normalizeNvidiaModelId(model) {
   return m;
 }
 
+function normalizeOpenRouterModelId(model) {
+  const m = clean(model);
+  const stripped = m.toLowerCase().startsWith('openrouter/') ? m.slice('openrouter/'.length) : m;
+  if (/-\d{8}$/.test(stripped)) return stripped;
+  const entry = lookupExactCatalogModel(stripped);
+  if (entry?.defaultProvider === 'openrouter') {
+    return entry.id.replace(/^openrouter\//i, '');
+  }
+  if (entry) {
+    const orAlias = entry.aliases.find(a => a.toLowerCase().startsWith('openrouter/'));
+    if (orAlias) return orAlias.slice('openrouter/'.length);
+  }
+  return stripped;
+}
+
+function normalizeMagpieDecisionsModelId(model) {
+  const rawModel = clean(model);
+  const lower = rawModel.toLowerCase();
+  if (lower.startsWith('cloudflare-workers-ai/@cf/cloudflare/clef')) {
+    return rawModel.slice('cloudflare-workers-ai/'.length);
+  }
+  if (lower === 'cloudflare/clef' || lower === 'cloudflare/clef-flash') {
+    return `@cf/${rawModel}`;
+  }
+  const exact = lookupExactCatalogModel(rawModel)
+    || (lower.startsWith('openrouter/') ? lookupExactCatalogModel(rawModel.slice('openrouter/'.length)) : null);
+  if (exact?.defaultProvider === 'openrouter') {
+    return `openrouter/${exact.id.replace(/^openrouter\//i, '')}`;
+  }
+  return rawModel;
+}
+
 function normalizeCloudflareModelId(model) {
   let m = clean(model).replace(/^(?:cloudflare-workers-ai|cloudflare-jev|openrouter)\//i, '');
   if (!m) return '@cf/cloudflare/clef';
@@ -383,13 +447,8 @@ function resolveMagpieRoute(baseUrl, model, explicitProvider) {
     };
   }
 
-  // Strip cloudflare-workers-ai/ prefix if targeting Magpie /v1/decisions
-  let effectiveModel = rawModel;
-  if (lower.startsWith('cloudflare-workers-ai/@cf/cloudflare/clef')) {
-    effectiveModel = rawModel.slice('cloudflare-workers-ai/'.length);
-  } else if (lower === 'cloudflare/clef' || lower === 'cloudflare/clef-flash') {
-    effectiveModel = `@cf/${rawModel}`;
-  }
+  // Strip/canonicalize prefixes for Magpie /v1/decisions
+  const effectiveModel = normalizeMagpieDecisionsModelId(rawModel);
 
   return {
     endpoint: `${baseWithV1}/decisions`,
@@ -427,10 +486,10 @@ export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides =
   const normalizedExplicitProvider = (explicitProvider && explicitProvider.toLowerCase() !== 'auto')
     ? explicitProvider.toLowerCase()
     : '';
+  const targetUrlForProvider = explicitEndpoint || explicitBaseUrl;
   const provider = normalizedExplicitProvider
-    || ((explicitBaseUrl && isLoopbackUrl(explicitBaseUrl)) || (explicitEndpoint && isLoopbackUrl(explicitEndpoint))
-      ? 'magpie'
-      : inferProviderFromModel(model));
+    || inferProviderFromUrl(targetUrlForProvider)
+    || inferProviderFromModel(model);
 
   const fileEnabledFlag = clean(fileEnv.DECISION_ENABLED).toLowerCase();
   const explicitlyDisabledInFile = fileEnabledFlag === 'false' || fileEnabledFlag === '0';
@@ -457,8 +516,10 @@ export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides =
 
   if (explicitEndpoint) {
     endpoint = explicitEndpoint;
-    protocol = inferProtocolFromEndpoint(endpoint, explicitProvider, model);
+    protocol = inferProtocolFromEndpoint(endpoint, normalizedExplicitProvider, model);
     if (protocol === 'nvidia_nim') effectiveModel = normalizeNvidiaModelId(model);
+    else if (provider === 'openrouter') effectiveModel = normalizeOpenRouterModelId(model);
+    else if (provider === 'magpie' && protocol === 'decisions_map') effectiveModel = normalizeMagpieDecisionsModelId(model);
   } else if (explicitBaseUrl) {
     if (provider === 'magpie' || isLoopbackUrl(explicitBaseUrl)) {
       const magpie = resolveMagpieRoute(explicitBaseUrl, model, explicitProvider);
@@ -491,6 +552,7 @@ export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides =
       } else {
         endpoint = pathname === '' ? `${trimmed}/v1/decisions` : `${trimmed}/decisions`;
         protocol = 'decisions_map';
+        if (provider === 'openrouter') effectiveModel = normalizeOpenRouterModelId(model);
       }
     }
   } else {
@@ -503,10 +565,7 @@ export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides =
     } else if (provider === 'openrouter') {
       endpoint = 'https://openrouter.ai/api/v1/decisions';
       protocol = 'decisions_map';
-      if (!effectiveModel.includes('/')) {
-        const entry = lookupCatalogModel(effectiveModel);
-        if (entry?.id) effectiveModel = entry.id.replace(/^openrouter\//i, '');
-      }
+      effectiveModel = normalizeOpenRouterModelId(model);
     } else if (provider === 'nvidia') {
       endpoint = 'https://integrate.api.nvidia.com/v1/systemone';
       protocol = 'nvidia_nim';
@@ -702,8 +761,9 @@ function serializeStateForTextInput(state) {
   return JSON.stringify(state);
 }
 
-function formatEffectiveModelForProtocol(model, protocol, endpoint) {
+function formatEffectiveModelForProtocol(model, protocol, endpoint, provider = '') {
   const m = clean(model);
+  const p = clean(provider).toLowerCase();
   if (protocol === 'gemini_native') {
     return m.replace(/^(?:google\/)?(?:models\/)?/i, '');
   }
@@ -717,12 +777,11 @@ function formatEffectiveModelForProtocol(model, protocol, endpoint) {
     return normalizeNvidiaModelId(m);
   }
   if (protocol === 'decisions_map') {
-    if (endpoint && endpoint.includes('openrouter.ai')) {
-      if (m.toLowerCase().startsWith('openrouter/')) return m.slice('openrouter/'.length);
-      if (!m.includes('/')) {
-        const entry = lookupCatalogModel(m);
-        if (entry?.id) return entry.id.replace(/^openrouter\//i, '');
-      }
+    if (p === 'openrouter' || (endpoint && endpoint.includes('openrouter.ai'))) {
+      return normalizeOpenRouterModelId(m);
+    }
+    if (p === 'magpie' || (endpoint && isLoopbackUrl(endpoint))) {
+      return normalizeMagpieDecisionsModelId(m);
     }
     return m;
   }
@@ -735,10 +794,14 @@ function formatEffectiveModelForProtocol(model, protocol, endpoint) {
 export function buildAdapterRequest(normalized, resolvedConfig) {
   const protocol = resolvedConfig.protocol || 'decisions_map';
   const endpoint = resolvedConfig.endpoint;
+  const candidateModel = (normalized.model && normalized.model !== resolvedConfig.model)
+    ? normalized.model
+    : (resolvedConfig.effectiveModel || resolvedConfig.model);
   const effectiveModel = formatEffectiveModelForProtocol(
-    normalized.model || resolvedConfig.effectiveModel || resolvedConfig.model,
+    candidateModel,
     protocol,
-    endpoint
+    endpoint,
+    resolvedConfig.provider
   );
 
   const catalogEntry = lookupCatalogModel(effectiveModel) || lookupCatalogModel(resolvedConfig.model);

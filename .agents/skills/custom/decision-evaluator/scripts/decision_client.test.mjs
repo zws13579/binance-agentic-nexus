@@ -531,3 +531,118 @@ test('Copilot review regression: alias provider inference, DECISION_PROVIDER=aut
     assert.equal(req.body.questions.risk.criteria.length, 11);
   }
 });
+
+test('Copilot follow-up regression: auto endpoint provider lookup and Magpie/OpenRouter alias normalization', async () => {
+  // 1. auto mode with explicit endpoint/baseUrl infers provider from URL before API key lookup (even with default Gemini model)
+  const autoOpenaiEndpoint = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_ENDPOINT: 'https://api.openai.com/v1/decisions',
+    OPENAI_API_KEY: 'offline-openai-key'
+  });
+  assert.equal(autoOpenaiEndpoint.enabled, true);
+  assert.equal(autoOpenaiEndpoint.provider, 'openai');
+  assert.equal(autoOpenaiEndpoint.protocol, 'openai_decisions');
+  assert.equal(autoOpenaiEndpoint.apiKey, 'offline-openai-key');
+
+  const autoCfEndpoint = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_ENDPOINT: 'https://api.cloudflare.com/client/v4/accounts/acc-1/ai/run/@cf/cloudflare/clef',
+    CLOUDFLARE_API_TOKEN: 'offline-cf-token'
+  });
+  assert.equal(autoCfEndpoint.enabled, true);
+  assert.equal(autoCfEndpoint.provider, 'cloudflare');
+  assert.equal(autoCfEndpoint.protocol, 'cloudflare_native');
+  assert.equal(autoCfEndpoint.apiKey, 'offline-cf-token');
+
+  const autoOrBase = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_BASE_URL: 'https://openrouter.ai/api/v1',
+    OPENROUTER_API_KEY: 'offline-or-key'
+  });
+  assert.equal(autoOrBase.enabled, true);
+  assert.equal(autoOrBase.provider, 'openrouter');
+  assert.equal(autoOrBase.protocol, 'decisions_map');
+  assert.equal(autoOrBase.apiKey, 'offline-or-key');
+  assert.equal(autoOrBase.effectiveModel, 'google/gemini-decision-2');
+
+  const autoNvidiaEndpoint = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_ENDPOINT: 'https://integrate.api.nvidia.com/v1/systemone',
+    NVIDIA_API_KEY: 'offline-nv-key'
+  });
+  assert.equal(autoNvidiaEndpoint.enabled, true);
+  assert.equal(autoNvidiaEndpoint.provider, 'nvidia');
+  assert.equal(autoNvidiaEndpoint.protocol, 'nvidia_nim');
+  assert.equal(autoNvidiaEndpoint.apiKey, 'offline-nv-key');
+
+  const autoGeminiNonGemModel = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_MODEL: 'gpt-6-luna',
+    DECISION_ENDPOINT: 'https://generativelanguage.googleapis.com/v1beta/decisions',
+    GEMINI_API_KEY: 'offline-gem-key'
+  });
+  assert.equal(autoGeminiNonGemModel.enabled, true);
+  assert.equal(autoGeminiNonGemModel.provider, 'gemini');
+  assert.equal(autoGeminiNonGemModel.protocol, 'gemini_native');
+  assert.equal(autoGeminiNonGemModel.apiKey, 'offline-gem-key');
+
+  // Process-level endpoint key must still stay isolated in auto mode when .env lacks key
+  const procOnlyAutoEndpoint = resolveDecisionConfig(
+    { DECISION_PROVIDER: 'auto', DECISION_ENDPOINT: 'https://api.openai.com/v1/decisions' },
+    { OPENAI_API_KEY: 'offline-leaked-process-openai' }
+  );
+  assert.equal(procOnlyAutoEndpoint.enabled, false);
+  assert.equal(procOnlyAutoEndpoint.apiKey, '');
+
+  // 2. Magpie local routing normalizes catalog OpenRouter aliases and leaves custom/dated IDs untouched
+  for (const [alias, expected] of [
+    ['glide-v1.3', 'openrouter/fastino/glide-v1.3'],
+    ['fastino/glide-1.3', 'openrouter/fastino/glide-v1.3'],
+    ['fastino/glide-v1.3', 'openrouter/fastino/glide-v1.3'],
+    ['@cf/cloudflare/clef-2', 'openrouter/cloudflare/clef-2'],
+    ['@cf/cloudflare/clef-omni', 'openrouter/cloudflare/clef-omni'],
+    ['liquid/d1.2', 'openrouter/liquid/d1.2'],
+    ['acme/my-glide-model', 'acme/my-glide-model'],
+    ['liquid/d1.2-20261116', 'liquid/d1.2-20261116']
+  ]) {
+    const baseCfg = resolveDecisionConfig({ DECISION_BASE_URL: 'http://127.0.0.1:3425', DECISION_MODEL: alias });
+    assert.equal(baseCfg.effectiveModel, expected, `baseUrl alias ${alias}`);
+    const req = buildAdapterRequest(validateAndNormalizePayload({ state: 'BTC', questions: { ok: { type: 'noul', instructions: 'Ok?' } } }), baseCfg);
+    assert.equal(req.body.model, expected, `body model for ${alias}`);
+
+    const epCfg = resolveDecisionConfig({ DECISION_ENDPOINT: 'http://127.0.0.1:3425/v1/decisions', DECISION_MODEL: alias });
+    assert.equal(epCfg.effectiveModel, expected, `endpoint alias ${alias}`);
+  }
+
+  // 3. Direct OpenRouter normalizes both bare and prefixed aliases consistently
+  for (const [alias, expected] of [
+    ['glide-v1.3', 'fastino/glide-v1.3'],
+    ['fastino/glide-1.3', 'fastino/glide-v1.3'],
+    ['fastino/glide-v1.3', 'fastino/glide-v1.3'],
+    ['openrouter/fastino/glide-1.3', 'fastino/glide-v1.3'],
+    ['openrouter/fastino/glide-v1.3', 'fastino/glide-v1.3'],
+    ['openrouter/google/gemini-decision-2', 'google/gemini-decision-2']
+  ]) {
+    const orCfg = resolveDecisionConfig({ DECISION_API_KEY: 'offline-or-key', DECISION_PROVIDER: 'openrouter', DECISION_MODEL: alias });
+    assert.equal(orCfg.effectiveModel, expected, `openrouter alias ${alias}`);
+    const req = buildAdapterRequest(validateAndNormalizePayload({ state: 'BTC', questions: { ok: { type: 'noul', instructions: 'Ok?' } } }), orCfg);
+    assert.equal(req.body.model, expected, `openrouter body model for ${alias}`);
+  }
+
+  // 4. evaluateDecision sends normalized model in wire body even when overrideModel is passed
+  let capturedWireModel = null;
+  await evaluateDecision({
+    state: 'BTC',
+    questions: { ok: { type: 'noul', instructions: 'Ok?' } },
+    model: '@cf/cloudflare/clef-2',
+    runtimeConfig: { enabled: true, baseUrl: 'http://127.0.0.1:3425' },
+    fetchImpl: async (_url, init) => {
+      capturedWireModel = JSON.parse(init.body).model;
+      return new Response(
+        JSON.stringify({ model: 'cloudflare/clef-2', answers: { ok: { type: 'noul', noul: 0.6 } } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+  });
+  assert.equal(capturedWireModel, 'openrouter/cloudflare/clef-2');
+});
