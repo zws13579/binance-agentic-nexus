@@ -136,15 +136,19 @@ function normalizeEvidence(input, now) {
 }
 
 // Keep decisions, permissions and credentials out of the independent model state.
-function scrub(value) {
-  if (Array.isArray(value)) return value.map(scrub);
+function scrub(value, seen = new WeakSet()) {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  if (Array.isArray(value)) return value.map(item => scrub(item, seen));
   if (!object(value)) return value;
   const filtered = {};
-  const blockedControl = /^(?:agent(?:assessment|decision|direction|opinion|rationale|recommendation)|(?:decision|jev)assessment|allowed.*|.*permissions?|risklimits?|executionchecks?|tradeplans?|direction|setuptype|confidence|recommendations?)$/i;
-  const blockedCredential = /^(?:apikey|secret|token|authorization|seed)$|(?:apikey|secret|(?:access|refresh|auth|bearer|session|id|csrf)token|priv(?:ate)?key|accesskey|signingkey|(?:root|master|hd)key|password|passwd|passphrase|credential|authorization|cookie|mnemonic|seed(?:phrase|words?|key|hex|bytes?|entropy|backup|secret|material)|(?:recovery|backup|mnemonic)(?:phrase|words?|key|codes?|material)|(?:wallet|master|hd|private|account|recovery|backup|secret|root|bip39)seed|keystore|xprv|x(?:api|goog|mbx)key)/i;
+  const blockedControl = /^(?:agent.*|decision.*|jev.*|allowed.*|can(?:trade|execute|open|close|long|short|order|enter|exit).*|(?:should|may)(?:trade|execute|open|long|short|enter).*|is(?:allowed|approved|authorized|permitted|executable).*|.*(?:permissions?|authorized|approved|approval|permitted)|execution(?:checks?|authorized|approved|allowed|status|plan|permission|gate|mode|policy).*|risk(?:limits?|budget|caps?|checks?|policy|rules?|approval|gate).*|(?:trade|order)(?:plans?|direction|action|signal|allowed|authorized|approved|size|sizing|quantity|leverage|entry|exit|stop|target).*|direction|setuptype|confidence|recommendations?|verdict|stance|bias|action)$/i;
+  const blockedCredential = /^(?:apikey|secret|token|authorization|seed|wif|[xyzutv]prv|jwt|oauth|sessionid)$|(?:apikey|secret|(?:access|refresh|auth|bearer|session|id|csrf|oauth)token|priv(?:ate)?key|accesskey|signingkey|(?:root|master|hd|encryption|decryption|wallet|account)key|authheader|sessionid|jwt|password|passwd|passphrase|credential|authorization|cookie|mnemonic|seed(?:phrase|words?|key|hex|bytes?|entropy|backup|secret|material)|(?:recovery|backup|mnemonic)(?:phrase|words?|key|codes?|material)|(?:wallet|master|hd|private|account|recovery|backup|secret|root|bip39)seed|(?:priv(?:ate)?|wallet|btc|bitcoin|secret|key|export|import)wif|wif(?:key|priv(?:ate)?|secret|export|import)|walletimportformat|(?:priv(?:ate)?|wallet|btc|bitcoin|secret|master|hd|root|account|extended)[xyzutv]prv|keystore|x(?:api|goog|mbx)key)/i;
   for (const [key, entry] of Object.entries(value)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
     const normalizedKey = key.replace(/[\s_.-]+/g, '');
-    if (!blockedControl.test(normalizedKey) && !blockedCredential.test(normalizedKey)) filtered[key] = scrub(entry);
+    if (!blockedControl.test(normalizedKey) && !blockedCredential.test(normalizedKey)) filtered[key] = scrub(entry, seen);
   }
   return filtered;
 }
@@ -289,7 +293,9 @@ export async function evaluateFutures(input, { provider = 'auto', model = null, 
   if (nonempty(decisionProvider)) configOverrides.provider = decisionProvider.trim();
   if (nonempty(baseUrl)) configOverrides.baseUrl = baseUrl.trim();
   const config = provider === 'agent' ? null : runtimeConfig ?? getConfig(configOverrides);
-  const configEnabled = Boolean(config && (config.enabled !== undefined ? config.enabled : (nonempty(config.apiKey) || nonempty(config.endpoint))));
+  const configEnabled = Boolean(config && (config.enabled !== undefined
+    ? config.enabled
+    : (nonempty(config.apiKey) || nonempty(config.endpoint) || nonempty(config.baseUrl))));
   if (provider === 'decision' && !configEnabled) {
     return { ...output, success: false, status: 'decision_not_configured', decisionStatus: 'disabled_not_configured' };
   }
@@ -303,7 +309,7 @@ export async function evaluateFutures(input, { provider = 'auto', model = null, 
         ...(nonempty(baseUrl) ? { baseUrl: baseUrl.trim() } : {}),
         runtimeConfig: config
       });
-      if (!object(result) || result.metrics?.isMock === true || result.isMock === true || /mock/i.test(result.model ?? '')) {
+      if (!object(result) || result.metrics?.isMock === true || result.isMock === true || result.provider === 'mock' || /mock/i.test(result.model ?? '')) {
         return { ...output, success: false, status: 'mock_or_invalid_decision_result', decisionStatus: 'invalid_result' };
       }
       const answer = result.answers?.direction;

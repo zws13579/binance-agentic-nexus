@@ -1188,7 +1188,8 @@ export async function evaluateOpportunity(state, {
   const hasEnabledConfig = Boolean(config && (config.enabled !== undefined
     ? config.enabled
     : ((typeof config.apiKey === 'string' && Boolean(config.apiKey.trim())) ||
-       (typeof config.endpoint === 'string' && Boolean(config.endpoint.trim())))));
+       (typeof config.endpoint === 'string' && Boolean(config.endpoint.trim())) ||
+       (typeof config.baseUrl === 'string' && Boolean(config.baseUrl.trim())))));
   const agentInput = state.agentAssessment;
   const agentFailure = agentInput == null ? null : validateAgentAssessment(state, agentInput);
   const evaluation = {
@@ -1256,11 +1257,25 @@ export async function evaluateOpportunity(state, {
   if (anchor.status === 'invalid' || anchor.status === 'mismatch') {
     return finish(assessmentFailure('invalid_independent_anchor', '独立赔率无效或与目标选项映射不一致。'), null, 'invalid_input');
   }
-  const evaluationState = { ...state };
-  // The second opinion sees the evidence, not the first opinion or execution permissions.
-  delete evaluationState.agentAssessment;
-  delete evaluationState.allowed;
-  delete evaluationState.riskEnvelopeStatus;
+  const scrubEvaluationState = (value, seen = new WeakSet()) => {
+    if (value === null || typeof value !== 'object') return value;
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
+    if (Array.isArray(value)) return value.map(item => scrubEvaluationState(item, seen));
+    const filtered = {};
+    const blockedControl = /^(?:agent.*|decision.*|jev.*|allowed.*|riskenvelopestatus|can(?:trade|execute|open|close|long|short|order|enter|exit).*|(?:should|may)(?:trade|execute|open|long|short|enter).*|is(?:allowed|approved|authorized|permitted|executable).*|.*(?:permissions?|authorized|approved|approval|permitted)|execution(?:checks?|authorized|approved|allowed|status|plan|permission|gate|mode|policy).*|risk(?:limits?|budget|caps?|checks?|policy|rules?|approval|gate).*|(?:trade|order)(?:plans?|direction|action|signal|allowed|authorized|approved|size|sizing|quantity|leverage|entry|exit|stop|target).*)$/i;
+    const blockedCredential = /^(?:apikey|secret|token|authorization|seed|wif|[xyzutv]prv|jwt|oauth|sessionid)$|(?:apikey|secret|(?:access|refresh|auth|bearer|session|id|csrf|oauth)token|priv(?:ate)?key|accesskey|signingkey|(?:root|master|hd|encryption|decryption|wallet|account)key|authheader|sessionid|jwt|password|passwd|passphrase|credential|authorization|cookie|mnemonic|seed(?:phrase|words?|key|hex|bytes?|entropy|backup|secret|material)|(?:recovery|backup|mnemonic)(?:phrase|words?|key|codes?|material)|(?:wallet|master|hd|private|account|recovery|backup|secret|root|bip39)seed|(?:priv(?:ate)?|wallet|btc|bitcoin|secret|key|export|import)wif|wif(?:key|priv(?:ate)?|secret|export|import)|walletimportformat|(?:priv(?:ate)?|wallet|btc|bitcoin|secret|master|hd|root|account|extended)[xyzutv]prv|keystore|x(?:api|goog|mbx)key)/i;
+    for (const [key, entry] of Object.entries(value)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      const normalizedKey = key.replace(/[\s_.-]+/g, '');
+      if (!blockedControl.test(normalizedKey) && !blockedCredential.test(normalizedKey)) {
+        filtered[key] = scrubEvaluationState(entry, seen);
+      }
+    }
+    return filtered;
+  };
+  // The second opinion sees the evidence, not the first opinion, credentials or execution permissions.
+  const evaluationState = scrubEvaluationState(state);
   if (anchor.status !== 'verified') {
     // Do not let unverified legacy fields masquerade as independent evidence.
     for (const field of ['sharpBookmaker', 'sharpFairProbability', 'sharpOdds', 'sharpProb', 'sharpSource', 'sharpObservedAt', 'discrepancyBps']) {

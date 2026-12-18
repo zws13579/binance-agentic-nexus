@@ -909,3 +909,299 @@ test('Review follow-up regression: provider/endpoint mismatch, OpenRouter prefix
     'https://api.cloudflare.com/client/v4/accounts/acc-1/ai/run/@cf/cloudflare/clef'
   );
 });
+
+test('Cloudflare catalog capability, baseUrl guard, NVIDIA /v1/decisions normalization, and loopback native validation', async () => {
+  const simplePayload = validateAndNormalizePayload({ state: 'BTC', questions: { ok: { type: 'noul', instructions: 'Ok?' } } });
+
+  // 1. OpenRouter-only Clef 2 / Clef Omni must be rejected on Cloudflare native provider/endpoint/baseUrl
+  for (const model of ['openrouter/cloudflare/clef-2', 'openrouter/cloudflare/clef-omni', '@cf/cloudflare/clef-2']) {
+    const cfByProvider = resolveDecisionConfig({
+      DECISION_PROVIDER: 'cloudflare',
+      DECISION_ACCOUNT_ID: 'acc-1',
+      CLOUDFLARE_API_TOKEN: 'offline-cf-token',
+      DECISION_MODEL: model
+    });
+    assert.equal(cfByProvider.effectiveModel, model, `must not rewrite ${model} to @cf/cloudflare/clef-*`);
+    assert.throws(
+      () => buildAdapterRequest(simplePayload, cfByProvider),
+      err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_MODEL',
+      `expected rejection for ${model} on Cloudflare`
+    );
+
+    const cfByBaseUrl = resolveDecisionConfig({
+      DECISION_PROVIDER: 'auto',
+      DECISION_BASE_URL: 'https://api.cloudflare.com/client/v4',
+      DECISION_ACCOUNT_ID: 'acc-1',
+      CLOUDFLARE_API_TOKEN: 'offline-cf-token',
+      DECISION_MODEL: model
+    });
+    assert.throws(
+      () => buildAdapterRequest(simplePayload, cfByBaseUrl),
+      err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_MODEL'
+    );
+  }
+
+  const cfEndpointOpenRouterModel = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_ENDPOINT: 'https://api.cloudflare.com/client/v4/accounts/acc-1/ai/run/@cf/cloudflare/clef-2',
+    CLOUDFLARE_API_TOKEN: 'offline-cf-token'
+  });
+  assert.throws(
+    () => buildAdapterRequest(simplePayload, cfEndpointOpenRouterModel),
+    err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_MODEL'
+  );
+
+  for (const validCf of ['@cf/cloudflare/clef', '@cf/cloudflare/clef-flash']) {
+    const cfg = resolveDecisionConfig({
+      DECISION_PROVIDER: 'cloudflare',
+      DECISION_ACCOUNT_ID: 'acc-1',
+      CLOUDFLARE_API_TOKEN: 'offline-cf-token',
+      DECISION_MODEL: validCf
+    });
+    assert.equal(
+      buildAdapterRequest(simplePayload, cfg).url,
+      `https://api.cloudflare.com/client/v4/accounts/acc-1/ai/run/${validCf}`
+    );
+  }
+
+  // 2. Cloudflare baseUrl + Gemini model (or omitted default model) must not rewrite to @cf/models/gemini-* and must reject
+  for (const badModel of ['models/gemini-decision-2', undefined]) {
+    const cfGemini = resolveDecisionConfig({
+      DECISION_PROVIDER: 'auto',
+      DECISION_BASE_URL: 'https://api.cloudflare.com/client/v4',
+      DECISION_ACCOUNT_ID: 'acc-1',
+      CLOUDFLARE_API_TOKEN: 'offline-cf-token',
+      ...(badModel ? { DECISION_MODEL: badModel } : {})
+    });
+    assert.equal(cfGemini.effectiveModel, 'models/gemini-decision-2');
+    assert.throws(
+      () => buildAdapterRequest(simplePayload, cfGemini),
+      err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_MODEL'
+    );
+    await assert.rejects(
+      evaluateDecision({
+        state: 'BTC',
+        questions: { ok: { type: 'noul', instructions: 'Ok?' } },
+        runtimeConfig: cfGemini,
+        fetchImpl: async () => assert.fail('must reject Gemini model on Cloudflare baseUrl before fetch')
+      }),
+      err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_MODEL'
+    );
+  }
+
+  // 3. NVIDIA /v1/decisions (both direct NIM and Magpie native nvidia route) normalizes bare nemotron alias
+  for (const envCfg of [
+    {
+      DECISION_PROVIDER: 'nvidia',
+      DECISION_ENDPOINT: 'https://integrate.api.nvidia.com/v1/decisions',
+      DECISION_MODEL: 'nemotron-3.5-decision-8b',
+      NVIDIA_API_KEY: 'offline-nv-key'
+    },
+    {
+      DECISION_PROVIDER: 'auto',
+      DECISION_ENDPOINT: 'https://integrate.api.nvidia.com/v1/decisions',
+      DECISION_MODEL: 'nemotron-3.5-decision-8b',
+      NVIDIA_API_KEY: 'offline-nv-key'
+    },
+    {
+      DECISION_ENDPOINT: 'http://127.0.0.1:3425/v1/magpie/native/nvidia/v1/decisions',
+      DECISION_MODEL: 'nemotron-3.5-decision-8b'
+    }
+  ]) {
+    const cfg = resolveDecisionConfig(envCfg);
+    assert.equal(cfg.protocol, 'openai_decisions');
+    assert.equal(cfg.effectiveModel, 'nvidia/nemotron-3.5-decision-8b');
+    const req = buildAdapterRequest(simplePayload, cfg);
+    assert.equal(req.body.model, 'nvidia/nemotron-3.5-decision-8b');
+  }
+
+  // 4. Loopback native endpoints still enforce provider/model compatibility, while Magpie /v1/decisions stays multi-vendor
+  const loopbackGeminiMismatch = resolveDecisionConfig({
+    DECISION_PROVIDER: 'gemini',
+    DECISION_ENDPOINT: 'http://127.0.0.1:3425/v1beta/decisions',
+    DECISION_MODEL: 'gpt-6-luna'
+  });
+  assert.throws(
+    () => buildAdapterRequest(simplePayload, loopbackGeminiMismatch),
+    err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_MODEL'
+  );
+
+  const loopbackAutoGeminiPathMismatch = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_ENDPOINT: 'http://127.0.0.1:3425/v1beta/decisions',
+    DECISION_MODEL: 'gpt-6-luna'
+  });
+  assert.throws(
+    () => buildAdapterRequest(simplePayload, loopbackAutoGeminiPathMismatch),
+    err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_MODEL'
+  );
+
+  const loopbackOpenAiMismatch = resolveDecisionConfig({
+    DECISION_PROVIDER: 'openai',
+    DECISION_ENDPOINT: 'http://127.0.0.1:8080/v1/decisions',
+    DECISION_MODEL: 'models/gemini-decision-2'
+  });
+  assert.throws(
+    () => buildAdapterRequest(simplePayload, loopbackOpenAiMismatch),
+    err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_MODEL'
+  );
+
+  const magpieDecisionsMultiVendor = resolveDecisionConfig({
+    DECISION_BASE_URL: 'http://127.0.0.1:3425',
+    DECISION_MODEL: 'gpt-6-luna'
+  });
+  assert.equal(buildAdapterRequest(simplePayload, magpieDecisionsMultiVendor).body.model, 'gpt-6-luna');
+});
+
+test('Self-audit 10-point hardening regression: URL creds, protocol conflict, provider typo, idempotent baseUrls, strict normalization & cost', async () => {
+  const simplePayload = validateAndNormalizePayload({ state: 'BTC', questions: { ok: { type: 'noul', instructions: 'Ok?' } } });
+
+  // 1. Embedded URL credentials and raw invalid URL echoing must be blocked
+  await assert.rejects(
+    evaluateDecision({
+      state: 'BTC',
+      questions: { ok: { type: 'noul', instructions: 'Ok?' } },
+      runtimeConfig: { enabled: true, endpoint: 'https://user:offline-url-secret@api.openai.com/v1/decisions', provider: 'openai', model: 'gpt-6-luna' },
+      fetchImpl: async () => assert.fail('must reject embedded URL credentials before fetch')
+    }),
+    err => err.code === 'DECISION_CONFIG_INVALID_ENDPOINT' && !/offline-url-secret/.test(err.message)
+  );
+  await assert.rejects(
+    evaluateDecision({
+      state: 'BTC',
+      questions: { ok: { type: 'noul', instructions: 'Ok?' } },
+      runtimeConfig: { enabled: true, endpoint: 'not a url offline-bad-secret' },
+      fetchImpl: async () => assert.fail('must reject invalid endpoint without echoing raw URL')
+    }),
+    err => err.code === 'DECISION_CONFIG_INVALID_ENDPOINT' && !/offline-bad-secret/.test(err.message)
+  );
+
+  // 2. Protocol override conflicting with official endpoint host must be rejected
+  assert.throws(
+    () =>
+      buildAdapterRequest(simplePayload, {
+        enabled: true,
+        provider: 'openai',
+        protocol: 'gemini_native',
+        endpoint: 'https://api.openai.com/v1/decisions',
+        model: 'gpt-6-luna',
+        apiKey: 'offline-oai-key'
+      }),
+    err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_ENDPOINT'
+  );
+
+  // 3. Unknown provider typo must be rejected cleanly
+  assert.throws(
+    () =>
+      buildAdapterRequest(
+        simplePayload,
+        resolveDecisionConfig({
+          DECISION_PROVIDER: 'open_ai',
+          DECISION_BASE_URL: 'https://proxy.example',
+          DECISION_API_KEY: 'offline-key'
+        })
+      ),
+    err => err.code === 'DECISION_CONFIG_INVALID_PROVIDER'
+  );
+
+  // 4. Idempotent baseUrl path joining and OpenRouter root origin
+  assert.equal(
+    resolveDecisionConfig({ DECISION_BASE_URL: 'http://127.0.0.1:3425/v1/decisions', DECISION_MODEL: '@cf/cloudflare/clef' }).endpoint,
+    'http://127.0.0.1:3425/v1/decisions'
+  );
+  assert.equal(
+    resolveDecisionConfig({ DECISION_BASE_URL: 'https://openrouter.ai', DECISION_API_KEY: 'offline-or', DECISION_MODEL: 'glide-v1.3' }).endpoint,
+    'https://openrouter.ai/api/v1/decisions'
+  );
+  assert.equal(
+    resolveDecisionConfig({ DECISION_BASE_URL: 'https://openrouter.ai/api', DECISION_API_KEY: 'offline-or', DECISION_MODEL: 'glide-v1.3' }).endpoint,
+    'https://openrouter.ai/api/v1/decisions'
+  );
+  assert.equal(
+    resolveDecisionConfig({ DECISION_BASE_URL: 'https://api.openai.com/v1/decisions', DECISION_API_KEY: 'offline-oai', DECISION_MODEL: 'gpt-6-luna' }).endpoint,
+    'https://api.openai.com/v1/decisions'
+  );
+
+  // 5. Gemini on decisions_map serializes non-multimodal array state while preserving multimodal blocks
+  const geminiArrayReq = buildAdapterRequest(
+    validateAndNormalizePayload({ state: [{ symbol: 'BTC', price: 100 }], questions: { ok: { type: 'noul', instructions: 'Ok?' } } }),
+    resolveDecisionConfig({ DECISION_BASE_URL: 'http://127.0.0.1:3425', DECISION_MODEL: 'models/gemini-decision-2' })
+  );
+  assert.equal(typeof geminiArrayReq.body.state, 'string');
+  assert.match(geminiArrayReq.body.state, /BTC/);
+
+  const mmState = [{ type: 'text', text: 'Chart' }, { type: 'image', uri: 'https://example.com/c.png' }];
+  const geminiMmReq = buildAdapterRequest(
+    validateAndNormalizePayload({ state: mmState, questions: { ok: { type: 'noul', instructions: 'Ok?' } } }),
+    resolveDecisionConfig({ DECISION_BASE_URL: 'http://127.0.0.1:3425', DECISION_MODEL: 'models/gemini-decision-2' })
+  );
+  assert.deepEqual(geminiMmReq.body.state, mmState);
+
+  // 6. Strict payload validation rejects blank choice keys, blank score levels, and empty instructions
+  assert.throws(
+    () => validateAndNormalizePayload({ state: 'BTC', questions: { c: { type: 'choice', instructions: 'Pick', criteria: { '   ': 'Blank', A: 'Alpha' } } } }),
+    /empty option key/i
+  );
+  assert.throws(
+    () => validateAndNormalizePayload({ state: 'BTC', questions: { s: { type: 'score', instructions: 'Rate', criteria: ['Low', '   '] } } }),
+    /empty level/i
+  );
+  assert.throws(
+    () => validateAndNormalizePayload({ state: 'BTC', questions: { q: { type: 'noul', instructions: '   ' } } }),
+    /missing instructions/i
+  );
+
+  // 7. Reject unlabeled array probabilities & unexpected object probability keys
+  const normChoice = validateAndNormalizePayload({
+    state: 'BTC',
+    questions: { stance: { type: 'choice', instructions: 'Pick', criteria: { A: 'Alpha', B: 'Beta' } } }
+  });
+  assert.throws(
+    () =>
+      normalizeAdapterResponse(
+        { answers: { stance: { type: 'choice', choice: 'A', probabilities: [{ probability: 0.7 }, { probability: 0.3 }] } } },
+        normChoice,
+        { provider: 'openai', protocol: 'openai_decisions', model: 'gpt-6-luna' }
+      ),
+    err => err.code === 'DECISION_API_RESPONSE_INVALID'
+  );
+  assert.throws(
+    () =>
+      normalizeAdapterResponse(
+        { answers: { stance: { type: 'choice', choice: 'A', probabilities: { A: 0.7, B: 0.3, EXTRA: 0 } } } },
+        normChoice,
+        { provider: 'magpie', protocol: 'decisions_map', model: '@cf/cloudflare/clef' }
+      ),
+    err => err.code === 'DECISION_API_RESPONSE_INVALID'
+  );
+
+  // 8. Reject duplicate/unnamed entries in answers array
+  assert.throws(
+    () =>
+      normalizeAdapterResponse(
+        {
+          answers: [
+            { name: 'stance', type: 'choice', choice: 'A', probabilities: { A: 0.7, B: 0.3 } },
+            { name: 'stance', type: 'choice', choice: 'B', probabilities: { A: 0.3, B: 0.7 } }
+          ]
+        },
+        normChoice,
+        { provider: 'openai', protocol: 'openai_decisions', model: 'gpt-6-luna' }
+      ),
+    err => err.code === 'DECISION_API_RESPONSE_INVALID'
+  );
+
+  // 9. Usage sanitization guards negative cost and malformed token counts
+  const cleanCost = normalizeAdapterResponse(
+    {
+      answers: { stance: { type: 'choice', choice: 'A', probabilities: { A: 0.7, B: 0.3 } } },
+      usage: { input_tokens: -500, output_tokens: 'NaN', cost: -1 }
+    },
+    normChoice,
+    { provider: 'openai', protocol: 'openai_decisions', model: 'gpt-6-luna' }
+  );
+  assert.equal(cleanCost.usage.input_tokens, 0);
+  assert.equal(cleanCost.usage.output_tokens, 0);
+  assert.equal(cleanCost.metrics.costUsd, 0);
+  assert.equal(cleanCost.metrics.costSource, 'catalog_estimate');
+});

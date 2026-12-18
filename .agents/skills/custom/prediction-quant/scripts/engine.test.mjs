@@ -653,4 +653,48 @@ test('evaluateOpportunity handles disabled config, auto outage fallback, mock re
   });
   assert.equal(topLevelMockBlocked.success, false);
   assert.equal(topLevelMockBlocked.status, 'mock_blocked');
+
+  // Self-audit regression: recursive credential/control scrubbing & runtimeConfig.baseUrl enablement
+  let scrubbedState = null;
+  const baseUrlEnabledState = {
+    ...mkState('A', 0.4, 'enter', 0.62),
+    api_key: 'offline-pq-1',
+    mnemonic: 'offline-pq-2',
+    wif: 'offline-pq-3',
+    canTrade: true,
+    risk_limits: { maxBetUsd: 999 },
+    sentiment: {
+      polarScore: 0.4,
+      walletSeed: 'offline-pq-4',
+      agent_action: 'enter'
+    }
+  };
+  const baseUrlRes = await evaluateOpportunity(baseUrlEnabledState, {
+    provider: 'decision',
+    runtimeConfig: { baseUrl: 'http://127.0.0.1:3425', model: '@cf/cloudflare/clef-flash' },
+    evaluator: async req => {
+      scrubbedState = req.state;
+      return {
+        model: '@cf/cloudflare/clef-flash',
+        provider: 'magpie',
+        answers: {
+          direction: { type: 'choice', choice: 'execute_plus_ev', confidence: 0.8, probabilities: { execute_plus_ev: 0.8, reject_negative_ev: 0.1, pass_no_bet: 0.1 } },
+          outcome_probability: { type: 'noul', noul: 0.62, confidence: 0.62 }
+        },
+        metrics: { isMock: false }
+      };
+    }
+  });
+  assert.equal(baseUrlRes.success, true);
+  assert.equal(baseUrlRes.evaluation.provider, 'decision');
+  assert.equal(scrubbedState.tokenId, 'tok-A');
+  assert.equal(scrubbedState.sentiment.polarScore, 0.4);
+  assert.equal(scrubbedState.api_key, undefined);
+  assert.equal(scrubbedState.mnemonic, undefined);
+  assert.equal(scrubbedState.wif, undefined);
+  assert.equal(scrubbedState.canTrade, undefined);
+  assert.equal(scrubbedState.risk_limits, undefined);
+  assert.equal(scrubbedState.sentiment.walletSeed, undefined);
+  assert.equal(scrubbedState.sentiment.agent_action, undefined);
+  assert.doesNotMatch(JSON.stringify(scrubbedState), /offline-pq-/);
 });

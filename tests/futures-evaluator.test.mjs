@@ -463,3 +463,99 @@ test('futures evaluator scrubs bare seed, recovery material aliases, and snake/s
   assert.equal(ev.nested.trade_plan, undefined);
   assert.doesNotMatch(JSON.stringify(payload.state), /offline-seed-/);
 });
+
+test('futures evaluator scrubs WIF/extended private keys and flat agent/permission keys while keeping wifPrice', () => {
+  const input = makeValidInput({
+    evidence: [
+      {
+        source: 'wallet-export',
+        wif: 'offline-priv-1',
+        private_wif: 'offline-priv-2',
+        wallet_wif: 'offline-priv-3',
+        wif_key: 'offline-priv-4',
+        yprv: 'offline-priv-5',
+        zprv: 'offline-priv-6',
+        tprv: 'offline-priv-7',
+        uprv: 'offline-priv-8',
+        vprv: 'offline-priv-9',
+        wallet_zprv: 'offline-priv-10',
+        agent_action: 'OPEN_LONG',
+        agent_probability: 0.91,
+        decision_direction: 'LONG',
+        canTrade: true,
+        execution_authorized: true,
+        human_approved: true,
+        should_trade: true,
+        nested: {
+          private_wif: 'offline-priv-11',
+          can_trade: true,
+          execution_authorized: true
+        },
+        wifPrice: 2.34,
+        seedRound: 'Series A',
+        tokenPrice: 102.5
+      }
+    ]
+  });
+
+  const payload = buildDecisionPayload(input, { observedAt: iso(FIXED_NOW - 1000), facts: input });
+  const ev = payload.state.evidence[0];
+  assert.equal(ev.source, 'wallet-export');
+  assert.equal(ev.wifPrice, 2.34);
+  assert.equal(ev.seedRound, 'Series A');
+  assert.equal(ev.tokenPrice, 102.5);
+  for (const key of [
+    'wif',
+    'private_wif',
+    'wallet_wif',
+    'wif_key',
+    'yprv',
+    'zprv',
+    'tprv',
+    'uprv',
+    'vprv',
+    'wallet_zprv',
+    'agent_action',
+    'agent_probability',
+    'decision_direction',
+    'canTrade',
+    'execution_authorized',
+    'human_approved',
+    'should_trade'
+  ]) {
+    assert.equal(ev[key], undefined, `expected evidence.${key} to be scrubbed`);
+  }
+  assert.equal(ev.nested.private_wif, undefined);
+  assert.equal(ev.nested.can_trade, undefined);
+  assert.equal(ev.nested.execution_authorized, undefined);
+  assert.doesNotMatch(JSON.stringify(payload.state), /offline-priv-/);
+});
+
+test('futures evaluator handles cyclic evidence, prototype keys, session/jwt creds, baseUrl config, and provider=mock', async () => {
+  const cyclic = { source: 'cyclic-feed', session_id: 'offline-sess-1', jwt: 'offline-jwt-1', oauth_token: 'offline-oauth-1', auth_header: 'offline-ah-1', encryption_key: 'offline-enc-1', wallet_key: 'offline-wk-1' };
+  cyclic.self = cyclic;
+  Object.defineProperty(cyclic, '__proto__', { value: { polluted: true }, enumerable: true, configurable: true });
+
+  const payload = buildDecisionPayload(
+    makeValidInput({ evidence: [cyclic] }),
+    { observedAt: iso(FIXED_NOW - 1000), facts: makeValidInput({ evidence: [cyclic] }) }
+  );
+  assert.equal(payload.state.evidence[0].source, 'cyclic-feed');
+  assert.equal(payload.state.evidence[0].self, '[Circular]');
+  assert.equal(Object.hasOwn(payload.state.evidence[0], '__proto__'), false);
+  assert.doesNotMatch(JSON.stringify(payload.state), /offline-(?:sess|jwt|oauth|ah|enc|wk)-1/);
+
+  // runtimeConfig.baseUrl enables evaluation even without explicit enabled/endpoint, and provider='mock' is blocked
+  const baseUrlMockBlocked = await evaluateFutures(makeValidInput(), {
+    provider: 'decision',
+    now: () => FIXED_NOW,
+    runtimeConfig: { baseUrl: 'http://127.0.0.1:3425', model: '@cf/cloudflare/clef' },
+    evaluateImpl: async () => ({
+      model: 'custom-test-model',
+      provider: 'mock',
+      answers: { direction: { type: 'choice', choice: 'LONG', confidence: 0.7, probabilities: { LONG: 0.7, SHORT: 0.1, WAIT: 0.1, NO_TRADE: 0.1 } } }
+    })
+  });
+  assert.equal(baseUrlMockBlocked.success, false);
+  assert.equal(baseUrlMockBlocked.status, 'mock_or_invalid_decision_result');
+});

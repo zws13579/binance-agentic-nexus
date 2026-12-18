@@ -228,12 +228,32 @@ export function isLoopbackUrl(rawUrl) {
   }
 }
 
+function sanitizeEndpointForDisplay(rawUrl) {
+  const raw = clean(rawUrl);
+  if (!raw) return '(Unresolved)';
+  try {
+    const u = new URL(raw);
+    u.username = '';
+    u.password = '';
+    u.search = '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return '(Invalid URL)';
+  }
+}
+
 function assertSafeEndpointUrl(rawUrl) {
   let parsed;
   try {
     parsed = new URL(rawUrl);
   } catch {
-    const err = new Error(`Invalid decision endpoint URL: ${rawUrl}`);
+    const err = new Error('Invalid decision endpoint URL.');
+    err.code = 'DECISION_CONFIG_INVALID_ENDPOINT';
+    throw err;
+  }
+  if (parsed.username || parsed.password) {
+    const err = new Error('Decision endpoint URL must not include embedded credentials.');
     err.code = 'DECISION_CONFIG_INVALID_ENDPOINT';
     throw err;
   }
@@ -366,6 +386,7 @@ function inferProtocolFromEndpoint(endpoint, providerHint, model) {
     if (pathname.includes('/v1/magpie/native/nvidia/v1/systemone')) return 'nvidia_nim';
     if (pathname.includes('/v1/magpie/native/nvidia/v1/decisions')) return 'openai_decisions';
     if (host === 'api.openai.com' && pathname.includes('/decisions')) return 'openai_decisions';
+    if (host === 'integrate.api.nvidia.com' && pathname.includes('/decisions')) return 'openai_decisions';
     if (host === 'integrate.api.nvidia.com' && pathname.includes('/systemone')) return 'nvidia_nim';
     if (pathname.includes('/decisions')) return 'decisions_map';
   } catch {
@@ -427,6 +448,18 @@ function normalizeMagpieDecisionsModelId(model) {
   return cfStripped;
 }
 
+function isCloudflareNativeModel(model) {
+  const raw = clean(model);
+  if (!raw) return false;
+  const entry = lookupExactCatalogModel(raw) || lookupExactCatalogModel(raw.replace(/-\d{8}$/, ''));
+  if (entry) return entry.defaultProvider === 'cloudflare';
+  const stripped = raw.replace(/^(?:cloudflare-workers-ai|cloudflare-jev)\//i, '').toLowerCase();
+  if (/^(?:@cf\/)?(?:models\/|google\/|openai\/|codex\/|nvidia\/|liquid\/|fastino\/)/.test(stripped)) {
+    return false;
+  }
+  return stripped.startsWith('@cf/') || stripped.startsWith('cloudflare/');
+}
+
 function normalizeCloudflareModelId(model) {
   let m = clean(model).replace(/^(?:cloudflare-workers-ai|cloudflare-jev|openrouter)\//i, '');
   if (!m) return '@cf/cloudflare/clef';
@@ -485,9 +518,12 @@ function resolveMagpieRoute(baseUrl, model, explicitProvider) {
 
   // Strip/canonicalize prefixes for Magpie /v1/decisions
   const effectiveModel = normalizeMagpieDecisionsModelId(rawModel);
+  const decisionsEndpoint = trimmedPath.endsWith('/decisions')
+    ? `${origin}${trimmedPath}`
+    : `${baseWithV1}/decisions`;
 
   return {
-    endpoint: `${baseWithV1}/decisions`,
+    endpoint: decisionsEndpoint,
     protocol: 'decisions_map',
     effectiveModel
   };
@@ -566,9 +602,21 @@ export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides =
         effectiveModel = pathModel;
       }
     }
-    if (protocol === 'nvidia_nim') effectiveModel = normalizeNvidiaModelId(model);
-    else if (provider === 'openrouter') effectiveModel = normalizeOpenRouterModelId(model);
-    else if (provider === 'magpie' && protocol === 'decisions_map') effectiveModel = normalizeMagpieDecisionsModelId(model);
+    let endpointPathname = '';
+    try {
+      endpointPathname = new URL(endpoint).pathname.toLowerCase();
+    } catch {
+      // Ignore malformed endpoint URL here
+    }
+    if (protocol === 'nvidia_nim' || provider === 'nvidia' || endpointPathname.includes('/v1/magpie/native/nvidia/')) {
+      effectiveModel = normalizeNvidiaModelId(model);
+    } else if (provider === 'openrouter') {
+      effectiveModel = normalizeOpenRouterModelId(model);
+    } else if (provider === 'magpie' && protocol === 'decisions_map') {
+      effectiveModel = normalizeMagpieDecisionsModelId(model);
+    } else if (protocol === 'cloudflare_native' && isCloudflareNativeModel(model)) {
+      effectiveModel = normalizeCloudflareModelId(model);
+    }
   } else if (explicitBaseUrl) {
     if (provider === 'magpie' || isLoopbackUrl(explicitBaseUrl)) {
       const magpie = resolveMagpieRoute(explicitBaseUrl, model, explicitProvider);
@@ -585,22 +633,52 @@ export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides =
       }
       const baseUrlOfficialProvider = getOfficialProviderForUrl(trimmed);
       if (provider === 'gemini' || baseUrlOfficialProvider === 'gemini') {
-        endpoint = pathname.endsWith('/v1beta') ? `${trimmed}/decisions` : `${trimmed}/v1beta/decisions`;
+        endpoint = pathname.endsWith('/v1beta/decisions')
+          ? trimmed
+          : pathname.endsWith('/v1beta')
+            ? `${trimmed}/decisions`
+            : `${trimmed}/v1beta/decisions`;
         protocol = 'gemini_native';
       } else if (provider === 'cloudflare' || baseUrlOfficialProvider === 'cloudflare') {
-        const cfModel = normalizeCloudflareModelId(model);
-        endpoint = accountId ? `${trimmed}/accounts/${accountId}/ai/run/${cfModel}` : `${trimmed}/ai/run/${cfModel}`;
+        const cfModel = isCloudflareNativeModel(model) ? normalizeCloudflareModelId(model) : model;
+        endpoint = pathname.includes('/ai/run/')
+          ? trimmed
+          : accountId
+            ? `${trimmed}/accounts/${accountId}/ai/run/${cfModel}`
+            : `${trimmed}/ai/run/${cfModel}`;
         protocol = 'cloudflare_native';
         effectiveModel = cfModel;
       } else if (provider === 'nvidia' || baseUrlOfficialProvider === 'nvidia') {
-        endpoint = pathname === '' ? `${trimmed}/v1/systemone` : `${trimmed}/systemone`;
+        endpoint = pathname.endsWith('/systemone')
+          ? trimmed
+          : pathname === ''
+            ? `${trimmed}/v1/systemone`
+            : `${trimmed}/systemone`;
         protocol = 'nvidia_nim';
         effectiveModel = normalizeNvidiaModelId(model);
       } else if (provider === 'openai' || baseUrlOfficialProvider === 'openai') {
-        endpoint = pathname === '' ? `${trimmed}/v1/decisions` : `${trimmed}/decisions`;
+        endpoint = pathname.endsWith('/decisions')
+          ? trimmed
+          : pathname === ''
+            ? `${trimmed}/v1/decisions`
+            : `${trimmed}/decisions`;
         protocol = 'openai_decisions';
+      } else if (baseUrlOfficialProvider === 'openrouter') {
+        endpoint = pathname.endsWith('/decisions')
+          ? trimmed
+          : pathname === ''
+            ? `${trimmed}/api/v1/decisions`
+            : pathname === '/api'
+              ? `${trimmed}/v1/decisions`
+              : `${trimmed}/decisions`;
+        protocol = 'decisions_map';
+        effectiveModel = normalizeOpenRouterModelId(model);
       } else {
-        endpoint = pathname === '' ? `${trimmed}/v1/decisions` : `${trimmed}/decisions`;
+        endpoint = pathname.endsWith('/decisions')
+          ? trimmed
+          : pathname === ''
+            ? `${trimmed}/v1/decisions`
+            : `${trimmed}/decisions`;
         protocol = 'decisions_map';
         if (provider === 'openrouter') effectiveModel = normalizeOpenRouterModelId(model);
       }
@@ -621,7 +699,7 @@ export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides =
       protocol = 'nvidia_nim';
       effectiveModel = normalizeNvidiaModelId(model);
     } else if (provider === 'cloudflare') {
-      const cfModel = normalizeCloudflareModelId(model);
+      const cfModel = isCloudflareNativeModel(model) ? normalizeCloudflareModelId(model) : model;
       endpoint = accountId ? `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${cfModel}` : null;
       protocol = 'cloudflare_native';
       effectiveModel = cfModel;
@@ -687,29 +765,58 @@ function normalizeCriteriaForChoice(qId, q) {
   if (!criteria && Array.isArray(q.choices)) {
     criteria = {};
     for (const item of q.choices) {
-      if (typeof item === 'string') criteria[item] = item;
-      else if (isPlainObject(item) && clean(item.value)) criteria[clean(item.value)] = clean(item.description) || clean(item.value);
+      if (typeof item === 'string') {
+        const key = clean(item);
+        if (!key) throw new Error(`Choice question [${qId}] contains an empty choice option.`);
+        if (Object.hasOwn(criteria, key)) throw new Error(`Choice question [${qId}] contains duplicate option "${key}".`);
+        criteria[key] = key;
+      } else if (isPlainObject(item) && clean(item.value)) {
+        const key = clean(item.value);
+        if (Object.hasOwn(criteria, key)) throw new Error(`Choice question [${qId}] contains duplicate option "${key}".`);
+        criteria[key] = clean(item.description) || key;
+      } else {
+        throw new Error(`Choice question [${qId}] contains an invalid choice item.`);
+      }
     }
   } else if (!criteria && Array.isArray(q.options)) {
     criteria = {};
     for (const opt of q.options) {
-      if (typeof opt === 'string') criteria[opt] = opt;
+      if (typeof opt !== 'string' || !clean(opt)) {
+        throw new Error(`Choice question [${qId}] contains an invalid choice option.`);
+      }
+      const key = clean(opt);
+      if (Object.hasOwn(criteria, key)) throw new Error(`Choice question [${qId}] contains duplicate option "${key}".`);
+      criteria[key] = key;
     }
   } else if (isPlainObject(criteria) && Array.isArray(criteria.options)) {
     const map = {};
     for (const opt of criteria.options) {
-      if (typeof opt === 'string') map[opt] = opt;
+      if (typeof opt !== 'string' || !clean(opt)) {
+        throw new Error(`Choice question [${qId}] contains an invalid choice option.`);
+      }
+      const key = clean(opt);
+      if (Object.hasOwn(map, key)) throw new Error(`Choice question [${qId}] contains duplicate option "${key}".`);
+      map[key] = key;
     }
     criteria = map;
   }
   if (!isPlainObject(criteria)) {
     throw new Error(`Choice question [${qId}] requires a criteria map (e.g. {"optA": "..."}).`);
   }
-  const optCount = Object.keys(criteria).length;
+  const normalizedMap = {};
+  for (const [rawKey, val] of Object.entries(criteria)) {
+    const key = clean(rawKey);
+    if (!key) throw new Error(`Choice question [${qId}] contains an empty option key.`);
+    if (Object.hasOwn(normalizedMap, key)) {
+      throw new Error(`Choice question [${qId}] contains duplicate option key "${key}".`);
+    }
+    normalizedMap[key] = typeof val === 'string' ? (clean(val) || key) : String(val ?? key);
+  }
+  const optCount = Object.keys(normalizedMap).length;
   if (optCount < 2 || optCount > 255) {
     throw new Error(`Choice question [${qId}] requires 2 to 255 options.`);
   }
-  return criteria;
+  return normalizedMap;
 }
 
 function normalizeCriteriaForScore(qId, q) {
@@ -719,15 +826,38 @@ function normalizeCriteriaForScore(qId, q) {
   if (isPlainObject(criteria)) criteria = Object.values(criteria);
   if (Array.isArray(criteria)) {
     criteria = criteria.map(item => {
-      if (typeof item === 'string') return item;
-      if (isPlainObject(item)) return clean(item.description) || clean(item.label) || JSON.stringify(item);
-      return String(item);
+      if (typeof item === 'string') {
+        const desc = clean(item);
+        if (!desc) throw new Error(`Score question [${qId}] contains an empty level description.`);
+        return desc;
+      }
+      if (isPlainObject(item)) {
+        const desc = clean(item.description) || clean(item.label);
+        if (!desc) throw new Error(`Score question [${qId}] contains an empty level object.`);
+        return desc;
+      }
+      const desc = clean(String(item ?? ''));
+      if (!desc) throw new Error(`Score question [${qId}] contains an empty level.`);
+      return desc;
     });
   }
   if (!Array.isArray(criteria) || criteria.length < 2 || criteria.length > 255) {
     throw new Error(`Score question [${qId}] requires a criteria array of 2 to 255 levels.`);
   }
   return criteria;
+}
+
+function hasValidInstructions(instructions) {
+  if (typeof instructions === 'string') return clean(instructions).length > 0;
+  if (Array.isArray(instructions)) {
+    if (instructions.length === 0) return false;
+    return instructions.every(item => isPlainObject(item) && typeof item.type === 'string')
+      || clean(String(flattenInstructions(instructions))).length > 0;
+  }
+  if (isPlainObject(instructions)) {
+    return typeof instructions.type === 'string' || clean(flattenInstructions(instructions)).length > 0;
+  }
+  return false;
 }
 
 /**
@@ -771,15 +901,15 @@ export function validateAndNormalizePayload(payload) {
     }
     q.type = canonicalType;
 
-    if (!q.instructions) {
-      throw new Error(`Question [${qId}] is missing instructions.`);
-    }
-
     if (isPlainObject(q.instructions) && q.instructions.criteria && !q.criteria) {
       q.criteria = q.instructions.criteria;
       const cloned = { ...q.instructions };
       delete cloned.criteria;
       q.instructions = cloned;
+    }
+
+    if (!hasValidInstructions(q.instructions)) {
+      throw new Error(`Question [${qId}] is missing instructions.`);
     }
 
     if (q.type === 'choice') {
@@ -817,33 +947,73 @@ function inferModelFamily(model) {
   const entry = lookupExactCatalogModel(m) || lookupExactCatalogModel(m.replace(/-\d{8}$/, ''));
   if (entry?.family) return entry.family;
   const lower = m.toLowerCase().replace(/^openrouter\//, '');
-  if (/^(?:google\/)?(?:models\/)?gemini-/.test(lower)) return 'gemini';
-  if (/^(?:openai\/|codex\/)?gpt-/.test(lower)) return 'openai';
-  if (lower.startsWith('nvidia/')) return 'nemotron';
+  const withoutCf = lower.replace(/^@cf\//, '');
+  if (/^(?:google\/)?(?:models\/)?gemini-/.test(withoutCf)) return 'gemini';
+  if (/^(?:openai\/|codex\/)?gpt-/.test(withoutCf)) return 'openai';
+  if (withoutCf.startsWith('nvidia/')) return 'nemotron';
+  if (withoutCf.startsWith('liquid/')) return 'liquid';
+  if (withoutCf.startsWith('fastino/')) return 'fastino';
   if (/^(?:@cf\/|cloudflare-workers-ai\/|cloudflare-jev\/|cloudflare\/)/.test(lower)) return 'clef';
-  if (lower.startsWith('liquid/')) return 'liquid';
-  if (lower.startsWith('fastino/')) return 'fastino';
   return null;
 }
 
+const KNOWN_PROVIDERS = new Set([
+  'auto',
+  'magpie',
+  'gemini',
+  'google',
+  'openai',
+  'openrouter',
+  'cloudflare',
+  'nvidia',
+  'decisions',
+  'systemone'
+]);
+
+const OFFICIAL_PROVIDER_PROTOCOLS = {
+  gemini: ['gemini_native'],
+  openai: ['openai_decisions'],
+  openrouter: ['decisions_map'],
+  cloudflare: ['cloudflare_native'],
+  nvidia: ['nvidia_nim', 'openai_decisions']
+};
+
 function assertProviderEndpointCompatibility(resolvedConfig) {
+  const rawProvider = clean(resolvedConfig.provider).toLowerCase();
+  if (rawProvider && !KNOWN_PROVIDERS.has(rawProvider)) {
+    const err = new Error(`Unsupported decision provider "${rawProvider}".`);
+    err.code = 'DECISION_CONFIG_INVALID_PROVIDER';
+    throw err;
+  }
+
   const endpoint = clean(resolvedConfig.endpoint);
   if (!endpoint) return;
   const officialEndpointProvider = getOfficialProviderForUrl(endpoint);
   if (!officialEndpointProvider) return;
-  const rawProvider = clean(resolvedConfig.provider).toLowerCase();
-  if (!rawProvider || rawProvider === 'auto') return;
-  const normalizedProvider = rawProvider === 'google' ? 'gemini' : rawProvider;
-  if (normalizedProvider !== officialEndpointProvider) {
+
+  if (rawProvider && rawProvider !== 'auto') {
+    const normalizedProvider = rawProvider === 'google' ? 'gemini' : rawProvider;
+    if (normalizedProvider !== officialEndpointProvider) {
+      const err = new Error(
+        `Provider "${rawProvider}" conflicts with official endpoint host for "${officialEndpointProvider}".`
+      );
+      err.code = 'DECISION_INCOMPATIBLE_PROVIDER_ENDPOINT';
+      throw err;
+    }
+  }
+
+  const protocol = clean(resolvedConfig.protocol).toLowerCase() || 'decisions_map';
+  const allowedProtocols = OFFICIAL_PROVIDER_PROTOCOLS[officialEndpointProvider];
+  if (allowedProtocols && !allowedProtocols.includes(protocol)) {
     const err = new Error(
-      `Provider "${rawProvider}" conflicts with official endpoint host for "${officialEndpointProvider}".`
+      `Protocol "${protocol}" conflicts with official endpoint host for "${officialEndpointProvider}".`
     );
     err.code = 'DECISION_INCOMPATIBLE_PROVIDER_ENDPOINT';
     throw err;
   }
 }
 
-function assertProviderModelCompatibility(effectiveModel, resolvedConfig) {
+function assertProviderModelCompatibility(effectiveModel, resolvedConfig, rawCandidateModel = effectiveModel) {
   const provider = clean(resolvedConfig.provider).toLowerCase();
   const protocol = clean(resolvedConfig.protocol).toLowerCase() || 'decisions_map';
   const endpoint = clean(resolvedConfig.endpoint);
@@ -858,19 +1028,40 @@ function assertProviderModelCompatibility(effectiveModel, resolvedConfig) {
   let strictTargetVendor = null;
   if (pathname.includes('/v1/magpie/native/nvidia/')) {
     strictTargetVendor = 'nvidia';
+  } else if (protocol === 'gemini_native') {
+    strictTargetVendor = 'gemini';
+  } else if (protocol === 'nvidia_nim') {
+    strictTargetVendor = 'nvidia';
+  } else if (protocol === 'cloudflare_native') {
+    strictTargetVendor = 'cloudflare';
+  } else if (protocol === 'openai_decisions') {
+    strictTargetVendor = (provider === 'nvidia' || getOfficialProviderForUrl(endpoint) === 'nvidia') ? 'nvidia' : 'openai';
   } else if (['magpie', 'openrouter', 'decisions'].includes(provider) || (endpoint && isLoopbackUrl(endpoint))) {
     strictTargetVendor = null;
-  } else if (provider === 'gemini' || provider === 'google' || protocol === 'gemini_native') {
+  } else if (provider === 'gemini' || provider === 'google') {
     strictTargetVendor = 'gemini';
-  } else if (provider === 'openai' || (protocol === 'openai_decisions' && getOfficialProviderForUrl(endpoint) === 'openai')) {
+  } else if (provider === 'openai') {
     strictTargetVendor = 'openai';
-  } else if (provider === 'nvidia' || protocol === 'nvidia_nim') {
+  } else if (provider === 'nvidia') {
     strictTargetVendor = 'nvidia';
-  } else if (provider === 'cloudflare' || protocol === 'cloudflare_native') {
+  } else if (provider === 'cloudflare') {
     strictTargetVendor = 'cloudflare';
   }
 
   if (!strictTargetVendor) return;
+
+  const rawModel = clean(rawCandidateModel) || effectiveModel;
+  const rawEntry = lookupExactCatalogModel(rawModel) || lookupExactCatalogModel(rawModel.replace(/-\d{8}$/, ''));
+  const effEntry = lookupExactCatalogModel(effectiveModel) || lookupExactCatalogModel(clean(effectiveModel).replace(/-\d{8}$/, ''));
+  const matchedEntry = rawEntry || effEntry;
+  if (matchedEntry?.defaultProvider && matchedEntry.defaultProvider !== strictTargetVendor) {
+    const err = new Error(
+      `Model "${rawModel}" defaults to provider "${matchedEntry.defaultProvider}" and is not supported by native provider "${strictTargetVendor}" (${protocol}).`
+    );
+    err.code = 'DECISION_INCOMPATIBLE_PROVIDER_MODEL';
+    throw err;
+  }
+
   const expectedFamilyMap = {
     gemini: 'gemini',
     openai: 'openai',
@@ -878,7 +1069,7 @@ function assertProviderModelCompatibility(effectiveModel, resolvedConfig) {
     cloudflare: 'clef'
   };
   const expectedFamily = expectedFamilyMap[strictTargetVendor];
-  const modelFamily = inferModelFamily(effectiveModel);
+  const modelFamily = inferModelFamily(rawModel) || inferModelFamily(effectiveModel);
   if (modelFamily && modelFamily !== expectedFamily) {
     const err = new Error(
       `Model "${effectiveModel}" (family "${modelFamily}") is incompatible with provider "${strictTargetVendor}" (${protocol}); set a compatible DECISION_MODEL.`
@@ -889,13 +1080,30 @@ function assertProviderModelCompatibility(effectiveModel, resolvedConfig) {
 
   if (protocol === 'cloudflare_native' && endpoint) {
     const endpointModel = extractCloudflareEndpointModel(endpoint);
-    const requestedCfModel = normalizeCloudflareModelId(effectiveModel);
-    if (endpointModel && requestedCfModel && endpointModel.toLowerCase() !== requestedCfModel.toLowerCase()) {
-      const err = new Error(
-        `Cloudflare endpoint targets model "${endpointModel}", conflicting with requested model "${effectiveModel}".`
-      );
-      err.code = 'DECISION_INCOMPATIBLE_PROVIDER_MODEL';
-      throw err;
+    if (endpointModel) {
+      const endpointEntry = lookupExactCatalogModel(endpointModel) || lookupExactCatalogModel(endpointModel.replace(/-\d{8}$/, ''));
+      if (endpointEntry?.defaultProvider && endpointEntry.defaultProvider !== 'cloudflare') {
+        const err = new Error(
+          `Cloudflare endpoint model "${endpointModel}" defaults to provider "${endpointEntry.defaultProvider}" and is not a Cloudflare Workers AI model.`
+        );
+        err.code = 'DECISION_INCOMPATIBLE_PROVIDER_MODEL';
+        throw err;
+      }
+      if (!isCloudflareNativeModel(effectiveModel)) {
+        const err = new Error(
+          `Model "${effectiveModel}" is incompatible with Cloudflare Workers AI endpoint "${endpointModel}".`
+        );
+        err.code = 'DECISION_INCOMPATIBLE_PROVIDER_MODEL';
+        throw err;
+      }
+      const requestedCfModel = normalizeCloudflareModelId(effectiveModel);
+      if (endpointModel.toLowerCase() !== requestedCfModel.toLowerCase()) {
+        const err = new Error(
+          `Cloudflare endpoint targets model "${endpointModel}", conflicting with requested model "${effectiveModel}".`
+        );
+        err.code = 'DECISION_INCOMPATIBLE_PROVIDER_MODEL';
+        throw err;
+      }
     }
   }
 }
@@ -914,7 +1122,10 @@ function formatEffectiveModelForProtocol(model, protocol, endpoint, provider = '
     return m.replace(/^(?:openrouter\/)?(?:google\/)?(?:models\/)?/i, '');
   }
   if (protocol === 'openai_decisions') {
-    if ((p === 'openai' || officialProvider === 'openai') && !pathname.includes('/v1/magpie/native/nvidia/')) {
+    if (p === 'nvidia' || officialProvider === 'nvidia' || pathname.includes('/v1/magpie/native/nvidia/')) {
+      return normalizeNvidiaModelId(m);
+    }
+    if (p === 'openai' || officialProvider === 'openai') {
       return m.replace(/^(?:openrouter\/)?(?:openai\/|codex\/)/i, '');
     }
     return m;
@@ -923,7 +1134,7 @@ function formatEffectiveModelForProtocol(model, protocol, endpoint, provider = '
     return normalizeNvidiaModelId(m);
   }
   if (protocol === 'cloudflare_native') {
-    return inferModelFamily(m) === 'clef' ? normalizeCloudflareModelId(m) : m;
+    return isCloudflareNativeModel(m) ? normalizeCloudflareModelId(m) : m;
   }
   if (protocol === 'decisions_map') {
     if (p === 'openrouter' || officialProvider === 'openrouter') {
@@ -954,7 +1165,7 @@ export function buildAdapterRequest(normalized, resolvedConfig) {
   );
 
   assertProviderEndpointCompatibility(resolvedConfig);
-  assertProviderModelCompatibility(effectiveModel, resolvedConfig);
+  assertProviderModelCompatibility(effectiveModel, resolvedConfig, candidateModel);
 
   const catalogEntry = lookupCatalogModel(effectiveModel) || lookupCatalogModel(resolvedConfig.model);
   const maxScoreLevels = catalogEntry?.maxScoreLevels ?? (protocol === 'openai_decisions' ? 10 : 255);
@@ -1081,8 +1292,8 @@ export function buildAdapterRequest(normalized, resolvedConfig) {
       ...(q.criteria ? { criteria: q.criteria } : {})
     };
   }
-  const wireState = isGeminiModel && isPlainObject(normalized.state)
-    ? JSON.stringify(normalized.state)
+  const wireState = isGeminiModel
+    ? serializeStateForTextInput(normalized.state)
     : normalized.state;
 
   return {
@@ -1107,8 +1318,7 @@ function optionalUnitFloat(val) {
 function normalizeProbabilityMap(rawProbs, expectedKeys) {
   const probs = {};
   if (Array.isArray(rawProbs)) {
-    for (let i = 0; i < rawProbs.length; i++) {
-      const item = rawProbs[i];
+    for (const item of rawProbs) {
       if (!isPlainObject(item)) {
         const err = new Error('Invalid probability entry in array: expected object.');
         err.code = 'DECISION_API_RESPONSE_INVALID';
@@ -1116,17 +1326,23 @@ function normalizeProbabilityMap(rawProbs, expectedKeys) {
       }
       const hasValue = item.value !== undefined && item.value !== null;
       const hasLabel = item.label !== undefined && item.label !== null;
-      let key = null;
-      if (hasValue && expectedKeys.includes(String(item.value))) {
-        key = String(item.value);
-      } else if (hasLabel && expectedKeys.includes(String(item.label))) {
-        key = String(item.label);
-      } else if (hasValue || hasLabel) {
+      if (!hasValue && !hasLabel) {
+        const err = new Error('Probability entry in array must include value or label.');
+        err.code = 'DECISION_API_RESPONSE_INVALID';
+        throw err;
+      }
+      const valueKey = hasValue && expectedKeys.includes(String(item.value)) ? String(item.value) : null;
+      const labelKey = hasLabel && expectedKeys.includes(String(item.label)) ? String(item.label) : null;
+      if (valueKey && labelKey && valueKey !== labelKey) {
+        const err = new Error('Conflicting probability value and label in response array.');
+        err.code = 'DECISION_API_RESPONSE_INVALID';
+        throw err;
+      }
+      const key = valueKey || labelKey;
+      if (!key) {
         const err = new Error('Unrecognized probability key or label in response array.');
         err.code = 'DECISION_API_RESPONSE_INVALID';
         throw err;
-      } else {
-        key = String(i);
       }
       if (Object.hasOwn(probs, key)) {
         const err = new Error(`Duplicate probability key [${key}] in response array.`);
@@ -1135,10 +1351,23 @@ function normalizeProbabilityMap(rawProbs, expectedKeys) {
       }
       probs[key] = item.probability;
     }
-  } else if (isPlainObject(rawProbs)) {
-    for (const [k, v] of Object.entries(rawProbs)) probs[String(k)] = v;
+    return probs;
   }
-  return probs;
+  if (isPlainObject(rawProbs)) {
+    for (const [k, v] of Object.entries(rawProbs)) {
+      const key = String(k);
+      if (!expectedKeys.includes(key)) {
+        const err = new Error(`Unexpected probability key [${key}] in response.`);
+        err.code = 'DECISION_API_RESPONSE_INVALID';
+        throw err;
+      }
+      probs[key] = v;
+    }
+    return probs;
+  }
+  const err = new Error('Missing or invalid probabilities container in response.');
+  err.code = 'DECISION_API_RESPONSE_INVALID';
+  throw err;
 }
 
 function validateAndNormalizeAnswer(qId, reqQ, rawAns) {
@@ -1250,18 +1479,24 @@ function validateAndNormalizeAnswer(qId, reqQ, rawAns) {
   };
 }
 
+function nonNegativeFinite(val, fallback = 0) {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : fallback;
+}
+
 function computeCost(inputTokens, outputTokens, rawUsage, resolvedConfig, modelName) {
-  if (typeof rawUsage?.cost === 'number' && Number.isFinite(rawUsage.cost)) {
+  if (typeof rawUsage?.cost === 'number' && Number.isFinite(rawUsage.cost) && rawUsage.cost >= 0) {
     return { costUsd: parseFloat(rawUsage.cost.toFixed(8)), costSource: 'provider' };
   }
+  const safeIn = nonNegativeFinite(inputTokens, 0);
+  const safeOut = nonNegativeFinite(outputTokens, 0);
   if (resolvedConfig?.pricingOverride) {
     const { inputCostPerM, outputCostPerM } = resolvedConfig.pricingOverride;
-    const usd = (inputTokens / 1e6) * inputCostPerM + (outputTokens / 1e6) * outputCostPerM;
+    const usd = (safeIn / 1e6) * inputCostPerM + (safeOut / 1e6) * outputCostPerM;
     return { costUsd: parseFloat(usd.toFixed(8)), costSource: 'env_override' };
   }
   const entry = lookupCatalogModel(modelName);
   if (entry && typeof entry.inputCostPerM === 'number') {
-    const usd = (inputTokens / 1e6) * entry.inputCostPerM + (outputTokens / 1e6) * (entry.outputCostPerM || 0);
+    const usd = (safeIn / 1e6) * entry.inputCostPerM + (safeOut / 1e6) * (entry.outputCostPerM || 0);
     return { costUsd: parseFloat(usd.toFixed(8)), costSource: 'catalog_estimate' };
   }
   return { costUsd: null, costSource: 'unknown' };
@@ -1270,7 +1505,18 @@ function computeCost(inputTokens, outputTokens, rawUsage, resolvedConfig, modelN
 function answersArrayToMap(arr) {
   const map = {};
   for (const item of arr) {
-    if (isPlainObject(item) && clean(item.name)) map[clean(item.name)] = item;
+    if (!isPlainObject(item) || !clean(item.name)) {
+      const err = new Error('Response answers array contains an invalid or unnamed entry.');
+      err.code = 'DECISION_API_RESPONSE_INVALID';
+      throw err;
+    }
+    const name = clean(item.name);
+    if (Object.hasOwn(map, name)) {
+      const err = new Error(`Duplicate answer entry [${name}] in response array.`);
+      err.code = 'DECISION_API_RESPONSE_INVALID';
+      throw err;
+    }
+    map[name] = item;
   }
   return map;
 }
@@ -1322,8 +1568,8 @@ export function normalizeAdapterResponse(rawJson, normalized, resolvedConfig, me
   }
 
   const rawUsage = isPlainObject(rawJson.usage) ? rawJson.usage : {};
-  const inputTokens = rawUsage.input_tokens ?? rawUsage.prompt_tokens ?? rawUsage.total_input_tokens ?? 0;
-  const outputTokens = rawUsage.output_tokens ?? rawUsage.completion_tokens ?? rawUsage.total_output_tokens ?? 0;
+  const inputTokens = nonNegativeFinite(rawUsage.input_tokens ?? rawUsage.prompt_tokens ?? rawUsage.total_input_tokens, 0);
+  const outputTokens = nonNegativeFinite(rawUsage.output_tokens ?? rawUsage.completion_tokens ?? rawUsage.total_output_tokens, 0);
   const reportedModel = clean(rawJson.model) || meta.effectiveModel || resolvedConfig.model;
   const { costUsd, costSource } = computeCost(inputTokens, outputTokens, rawUsage, resolvedConfig, reportedModel);
 
@@ -1529,7 +1775,11 @@ export async function evaluateDecision({
 // -------------------------------------------------------------
 function getArgValue(args, flag) {
   const idx = args.indexOf(flag);
-  return idx !== -1 && idx + 1 < args.length ? args[idx + 1] : null;
+  if (idx === -1) return null;
+  if (idx + 1 >= args.length || args[idx + 1].startsWith('--')) {
+    throw new Error(`Missing value for ${flag}.`);
+  }
+  return args[idx + 1];
 }
 
 async function runCli(args) {
@@ -1538,10 +1788,14 @@ async function runCli(args) {
     model: getArgValue(args, '--model'),
     provider: getArgValue(args, '--provider'),
     endpoint: getArgValue(args, '--endpoint'),
-    baseUrl: getArgValue(args, '--base-url')
+    baseUrl: getArgValue(args, '--base-url'),
+    accountId: getArgValue(args, '--account-id')
   };
   const timeoutArg = getArgValue(args, '--timeout-ms');
   const timeoutMs = timeoutArg === null ? 15000 : Number(timeoutArg);
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000) {
+    throw new Error('timeoutMs must be an integer between 1 and 120000.');
+  }
 
   if (args.length === 0 || args.includes('--help') || args.includes('-h')) {
     const cfg = getConfig(cliOverrides);
@@ -1554,7 +1808,7 @@ Location: .agents/skills/custom/decision-evaluator/scripts/decision_client.mjs
 Current Config:
   Provider:  ${cfg.provider}
   Protocol:  ${cfg.protocol}
-  Endpoint:  ${cfg.endpoint || '(Unresolved)'}
+  Endpoint:  ${sanitizeEndpointForDisplay(cfg.endpoint)}
   Model:     ${cfg.model}
   Auth:      ${authStatus}
   Enabled:   ${cfg.enabled}
@@ -1572,6 +1826,7 @@ Options:
   --provider <name>        auto | magpie | gemini | openai | openrouter | cloudflare | nvidia | decisions
   --base-url <url>         Override gateway base URL (e.g. http://127.0.0.1:3425)
   --endpoint <url>         Override full endpoint URL
+  --account-id <id>        Override Cloudflare account ID
   --timeout-ms <ms>        Request timeout (1..120000, default 15000)
   --mock                   Deterministic offline test mode (never for real decisions)
 `);
@@ -1585,7 +1840,7 @@ Options:
 
   if (args.includes('test')) {
     const cfg = getConfig(cliOverrides);
-    console.log(`[Decision Client Self-Check] provider=${cfg.provider} protocol=${cfg.protocol} endpoint=${cfg.endpoint || 'none'} model=${cfg.model}`);
+    console.log(`[Decision Client Self-Check] provider=${cfg.provider} protocol=${cfg.protocol} endpoint=${sanitizeEndpointForDisplay(cfg.endpoint)} model=${cfg.model}`);
     const pingState = 'Binance Agentic Nexus connectivity check';
     const pingQuestions = {
       ping_check: { type: 'noul', instructions: 'Is this a valid connectivity test ping?' }
@@ -1670,6 +1925,7 @@ Options:
       ...(cliOverrides.provider ? { provider: cliOverrides.provider } : {}),
       ...(cliOverrides.endpoint ? { endpoint: cliOverrides.endpoint } : {}),
       ...(cliOverrides.baseUrl ? { baseUrl: cliOverrides.baseUrl } : {}),
+      ...(cliOverrides.accountId ? { accountId: cliOverrides.accountId } : {}),
       forceMock: isMock,
       timeoutMs
     });
