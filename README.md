@@ -31,7 +31,7 @@ The optional `baw` CLI is not an npm dependency of this project. If a Web3 workf
 
 - Public spot and USDⓈ-M market data, a direction-neutral futures scanner, and an evidence-oriented evaluator.
 - Authenticated account reads and protected order, funding, and reconciliation workflows. The CLI's `--approved` / `--dry-run` gate applies only to `open-tpsl`, `redeem-earn`, `transfer-to-futures`, and `transfer-from-futures`; other write commands do not share that uniform flag gate. Every write still requires explicit user authorization. Read-only commands such as ticker and reconcile can still contact production. Official third-party skills have their own behavior and prerequisites.
-- Optional official Binance and TypeSafe skill submodules, plus project-maintained prediction and Square workflows.
+- Optional official Binance skill submodule, plus project-maintained prediction, decision-model, and Square workflows.
 - An optional project-local `undici` proxy bootstrap for port-proxy mode. TUN mode can use Node's native `fetch` directly.
 
 For a production **read-only** public market request, run:

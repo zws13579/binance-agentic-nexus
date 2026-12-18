@@ -1,0 +1,279 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluateFutures, buildDecisionPayload, runCli } from '../scripts/futures_evaluator.mjs';
+
+const FIXED_NOW = 1_800_000_000_000;
+const iso = ms => new Date(ms).toISOString();
+
+function makeClosedCandles(count, intervalMs, basePrice = 100) {
+  const anchor = FIXED_NOW - 2000;
+  return Array.from({ length: count }, (_, idx) => {
+    const closeTime = anchor - (count - 1 - idx) * intervalMs;
+    const openTime = closeTime - intervalMs + 1;
+    const open = basePrice + idx * 0.1;
+    const close = open + 0.05;
+    return { openTime, closeTime, open, high: close + 0.2, low: open - 0.2, close, volume: 100, quoteVolume: 10000 };
+  });
+}
+
+function makeFrame(intervalMs) {
+  const candles = makeClosedCandles(20, intervalMs);
+  const last = candles.at(-1);
+  return {
+    status: 'OK',
+    features: {
+      signalCloseTime: last.closeTime,
+      signalClose: last.close,
+      boxTop: last.close + 2,
+      boxBottom: last.close - 2,
+      volumeRatio: 1.5,
+      atr14: 1.2,
+      ema20: { value: last.close - 0.3 },
+      ema50: { value: last.close - 0.8 }
+    },
+    candles,
+    currentCandleStatus: 'OK',
+    currentCandle: {
+      openTime: last.closeTime + 1,
+      closeTime: last.closeTime + intervalMs,
+      open: last.close,
+      high: last.close + 0.5,
+      low: last.close - 0.1,
+      close: last.close + 0.3,
+      volume: 12,
+      quoteVolume: 1200
+    }
+  };
+}
+
+function makeValidInput(overrides = {}) {
+  const observedAt = iso(FIXED_NOW - 1000);
+  return {
+    symbol: 'BTCUSDT',
+    observedAt,
+    currentPrice: 102.5,
+    timeframes: {
+      '4h': makeFrame(14_400_000),
+      '1h': makeFrame(3_600_000),
+      '15m': makeFrame(900_000)
+    },
+    agentAssessment: {
+      symbol: 'BTCUSDT',
+      direction: 'LONG',
+      setupType: 'breakout_long',
+      rationale: 'Closed 15m/1h structure above EMA20/EMA50 with volume expansion.',
+      counterEvidence: ['Approaching higher-timeframe resistance'],
+      invalidations: ['15m close back below 100.5'],
+      source: 'unit-test-agent',
+      evaluatedAt: iso(FIXED_NOW - 500),
+      expiresAt: iso(FIXED_NOW + 600_000)
+    },
+    tradePlan: {
+      entryPrice: 102.5,
+      stopLoss: 100.5,
+      takeProfit: 106.5,
+      quantity: 1,
+      leverage: 5
+    },
+    riskLimits: {
+      maxLossUsd: 10,
+      maxNotionalUsd: 500,
+      maxLeverage: 10,
+      maxSlippageBps: 15,
+      source: 'unit-test-limits'
+    },
+    executionChecks: {
+      accountModeKnown: true,
+      flat: true,
+      noPendingEntry: true,
+      filtersPassed: true,
+      availableMarginUsd: 100,
+      slippageBps: 5,
+      observedAt
+    },
+    executionCosts: {
+      entryUsd: 0.05,
+      stopExitUsd: 0.05,
+      targetExitUsd: 0.05,
+      fundingUsd: 0.01,
+      quantity: 1,
+      source: 'unit-test-costs',
+      observedAt
+    },
+    ...overrides
+  };
+}
+
+test('futures evaluator scrubs private/agent fields and caps model snapshot to 8 closed candles', async () => {
+  const input = makeValidInput({ decisionInstructions: 'Check funding crowding' });
+  let capturedReq = null;
+  const out = await evaluateFutures(input, {
+    provider: 'decision',
+    model: 'models/gemini-decision-2',
+    now: () => FIXED_NOW,
+    runtimeConfig: { enabled: true, endpoint: 'http://127.0.0.1:3425/v1/decisions', model: 'models/gemini-decision-2' },
+    evaluateImpl: async req => {
+      capturedReq = req;
+      return {
+        model: 'models/gemini-decision-2',
+        provider: 'magpie',
+        answers: {
+          direction: {
+            type: 'choice',
+            choice: 'LONG',
+            confidence: 0.82,
+            probabilities: { LONG: 0.82, SHORT: 0.04, WAIT: 0.10, NO_TRADE: 0.04 }
+          }
+        },
+        metrics: { isMock: false }
+      };
+    }
+  });
+
+  assert.equal(out.success, true);
+  assert.equal(out.providerUsed, 'agent+decision');
+  assert.equal(out.decisionStatus, 'evaluated');
+  assert.equal(out.decisionAssessment.direction, 'LONG');
+  assert.equal(out.readyForHumanApproval, true);
+  assert.equal(capturedReq.state.agentAssessment, undefined);
+  assert.equal(capturedReq.state.tradePlan, undefined);
+  assert.equal(capturedReq.state.riskLimits, undefined);
+  assert.equal(capturedReq.state.timeframes['15m'].closedCandleCount, 20);
+  assert.equal(capturedReq.state.timeframes['15m'].candles.length, 8);
+  assert.equal(capturedReq.state.timeframes['15m'].candleWindow, 'last_8_closed');
+  assert.match(capturedReq.questions.direction.instructions, /Check funding crowding/);
+});
+
+test('futures evaluator handles WAIT/NO_TRADE, directional conflict, timeout fallback, and strict HTTP failure', async () => {
+  // WAIT requires setupType=null and succeeds in agent-only mode
+  const waitOut = await evaluateFutures(
+    makeValidInput({
+      agentAssessment: {
+        symbol: 'BTCUSDT',
+        direction: 'WAIT',
+        setupType: null,
+        rationale: 'Mixed signals across timeframes.',
+        counterEvidence: ['Low volume'],
+        invalidations: ['Breakout above boxTop'],
+        source: 'unit-test-agent',
+        evaluatedAt: iso(FIXED_NOW - 500),
+        expiresAt: iso(FIXED_NOW + 600_000)
+      }
+    }),
+    { provider: 'agent', now: () => FIXED_NOW }
+  );
+  assert.equal(waitOut.success, true);
+  assert.equal(waitOut.direction, 'WAIT');
+  assert.equal(waitOut.readyForHumanApproval, false);
+
+  // Conflict forces WAIT and blocks readyForHumanApproval
+  const conflictOut = await evaluateFutures(makeValidInput(), {
+    provider: 'decision',
+    now: () => FIXED_NOW,
+    runtimeConfig: { enabled: true, endpoint: 'http://127.0.0.1:3425/v1/decisions' },
+    evaluateImpl: async () => ({
+      model: '@cf/cloudflare/clef',
+      provider: 'magpie',
+      answers: {
+        direction: {
+          type: 'choice',
+          choice: 'WAIT',
+          confidence: 0.70,
+          probabilities: { LONG: 0.15, SHORT: 0.05, WAIT: 0.70, NO_TRADE: 0.10 }
+        }
+      },
+      metrics: { isMock: false }
+    })
+  });
+  assert.equal(conflictOut.success, true);
+  assert.equal(conflictOut.status, 'assessment_conflict');
+  assert.equal(conflictOut.direction, 'WAIT');
+  assert.equal(conflictOut.readyForHumanApproval, false);
+  assert.ok(conflictOut.missingData.includes('resolve_agent_decision_direction_conflict'));
+
+  // auto falls back on DECISION_API_TIMEOUT
+  const timeoutFallback = await evaluateFutures(makeValidInput(), {
+    provider: 'auto',
+    now: () => FIXED_NOW,
+    runtimeConfig: { enabled: true, endpoint: 'https://example.com/v1/decisions', apiKey: 'k' },
+    evaluateImpl: async () => {
+      const err = new Error('timeout');
+      err.code = 'DECISION_API_TIMEOUT';
+      throw err;
+    }
+  });
+  assert.equal(timeoutFallback.success, true);
+  assert.equal(timeoutFallback.status, 'agent_fallback_network_error');
+  assert.equal(timeoutFallback.decisionStatus, 'network_failure_agent_fallback');
+
+  // auto does NOT fall back on DECISION_API_HTTP_ERROR
+  const httpFail = await evaluateFutures(makeValidInput(), {
+    provider: 'auto',
+    now: () => FIXED_NOW,
+    runtimeConfig: { enabled: true, endpoint: 'https://example.com/v1/decisions', apiKey: 'k' },
+    evaluateImpl: async () => {
+      const err = new Error('bad request');
+      err.code = 'DECISION_API_HTTP_ERROR';
+      throw err;
+    }
+  });
+  assert.equal(httpFail.success, false);
+  assert.equal(httpFail.status, 'decision_evaluation_failed');
+});
+
+test('futures evaluator rejects mock results, invalid probability sums, and unknown providers', async () => {
+  const badProvider = await evaluateFutures(makeValidInput(), { provider: 'jev', now: () => FIXED_NOW });
+  assert.equal(badProvider.success, false);
+  assert.equal(badProvider.status, 'invalid_provider');
+
+  const mockBlocked = await evaluateFutures(makeValidInput(), {
+    provider: 'decision',
+    now: () => FIXED_NOW,
+    runtimeConfig: { enabled: true, endpoint: 'http://127.0.0.1:3425/v1/decisions' },
+    evaluateImpl: async () => ({
+      model: 'mock',
+      answers: {
+        direction: { type: 'choice', choice: 'LONG', confidence: 0.5, probabilities: { LONG: 1, SHORT: 0, WAIT: 0, NO_TRADE: 0 } }
+      },
+      metrics: { isMock: true }
+    })
+  });
+  assert.equal(mockBlocked.success, false);
+  assert.equal(mockBlocked.status, 'mock_or_invalid_decision_result');
+
+  const badSum = await evaluateFutures(makeValidInput(), {
+    provider: 'decision',
+    now: () => FIXED_NOW,
+    runtimeConfig: { enabled: true, endpoint: 'http://127.0.0.1:3425/v1/decisions' },
+    evaluateImpl: async () => ({
+      model: 'models/gemini-decision-2',
+      answers: {
+        direction: { type: 'choice', choice: 'LONG', confidence: 0.5, probabilities: { LONG: 0.5, SHORT: 0.1, WAIT: 0.1, NO_TRADE: 0.1 } }
+      },
+      metrics: { isMock: false }
+    })
+  });
+  assert.equal(badSum.success, false);
+  assert.equal(badSum.status, 'invalid_decision_result');
+});
+
+test('futures evaluator CLI --help and --describe-input reflect decision contract', async () => {
+  let out = '';
+  const codeHelp = await runCli(['--help'], {
+    stdout: { write: s => { out += s; } },
+    stderr: { write: () => {} }
+  });
+  assert.equal(codeHelp, 0);
+  assert.match(out, /--provider auto\|agent\|decision/);
+  assert.match(out, /--model MODEL/);
+
+  let desc = '';
+  const codeDesc = await runCli(['--describe-input'], {
+    stdout: { write: s => { desc += s; } },
+    stderr: { write: () => {} }
+  });
+  assert.equal(codeDesc, 0);
+  const parsed = JSON.parse(desc);
+  assert.ok(parsed.decisionInstructions);
+  assert.equal(parsed.jevInstructions, undefined);
+});

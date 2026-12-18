@@ -3,7 +3,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { getConfig, evaluateSystemOne } from '../.agents/skills/custom/typesafe-evaluator/scripts/typesafe.mjs';
+import { getConfig, evaluateDecision } from '../.agents/skills/custom/decision-evaluator/scripts/decision_client.mjs';
 
 export const DIRECTIONS = ['LONG', 'SHORT', 'WAIT', 'NO_TRADE'];
 export const SETUP_TYPES = {
@@ -13,7 +13,7 @@ export const SETUP_TYPES = {
 };
 const INTERVALS = ['4h', '1h', '15m'];
 const INTERVAL_MS = { '4h': 14_400_000, '1h': 3_600_000, '15m': 900_000 };
-const NETWORK_ERRORS = new Set(['TYPESAFE_API_TIMEOUT', 'TYPESAFE_API_REQUEST_FAILED']);
+const NETWORK_ERRORS = new Set(['DECISION_API_TIMEOUT', 'DECISION_API_REQUEST_FAILED']);
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const nonempty = value => typeof value === 'string' && value.trim().length > 0;
 const number = value => typeof value === 'number' && Number.isFinite(value) ? value
@@ -42,15 +42,15 @@ export const INPUT_CONTRACT = {
   riskLimits: { maxLossUsd: 'positive', maxNotionalUsd: 'positive', maxLeverage: 'positive', maxSlippageBps: 'nonnegative', source: 'Required provenance for approval readiness' },
   executionChecks: { accountModeKnown: 'true', flat: 'true', noPendingEntry: 'true', filtersPassed: 'true', availableMarginUsd: 'nonnegative', slippageBps: 'nonnegative', observedAt: 'Required fresh timestamp' },
   executionCosts: { entryUsd: 'nonnegative', stopExitUsd: 'nonnegative', targetExitUsd: 'nonnegative', fundingUsd: 'nonnegative conservative allowance', quantity: 'must match tradePlan quantity', source: 'Required cost evidence', observedAt: 'Required fresh timestamp' },
-  jevInstructions: 'Optional additional contextual question; neutrality and evidence rules still apply',
+  decisionInstructions: 'Optional additional contextual question; neutrality and evidence rules still apply',
   note: 'Approval readiness is analysis only, never transaction authorization. No calibrated probability or binary EV is claimed. Missing cost/risk/execution data prevents readiness.'
 };
 
 function invalid(status, message) {
   return { success: false, schemaVersion: 1, status, error: message, direction: 'WAIT',
     probabilitySource: null, calibrated: false, readyForHumanApproval: false,
-    agentAssessment: null, jevAssessment: null, providerUsed: null,
-    jevStatus: 'not_requested', tradePlan: null, riskChecks: [], missingData: [] };
+    agentAssessment: null, decisionAssessment: null, providerUsed: null,
+    decisionStatus: 'not_requested', tradePlan: null, riskChecks: [], missingData: [] };
 }
 
 function validateAgent(input, now) {
@@ -140,14 +140,14 @@ function scrub(value) {
   if (Array.isArray(value)) return value.map(scrub);
   if (!object(value)) return value;
   const filtered = {};
-  const blocked = /^(?:agentAssessment|jevAssessment|allowed|permissions|riskLimits|executionChecks|tradePlan|direction|setupType|confidence|recommendation|apiKey|secret|token|authorization)$/i;
+  const blocked = /^(?:agentAssessment|decisionAssessment|jevAssessment|allowed|permissions|riskLimits|executionChecks|tradePlan|direction|setupType|confidence|recommendation|apiKey|secret|token|authorization)$/i;
   for (const [key, entry] of Object.entries(value)) {
     if (!blocked.test(key)) filtered[key] = scrub(entry);
   }
   return filtered;
 }
 
-export function buildJevPayload(input, evidence) {
+export function buildDecisionPayload(input, evidence) {
   const facts = scrub(evidence.facts);
   const observed = timestamp(facts.observedAt);
   const timeframes = {};
@@ -180,7 +180,7 @@ export function buildJevPayload(input, evidence) {
       direction: {
         type: 'choice',
         instructions: 'Compare LONG and SHORT neutrally using only sourced market evidence. Examine breakout/breakdown, trend pullback/rebound and range rejection; consider counterevidence, crowding and missing data. Choose WAIT for an unresolved condition or conflicting evidence and NO_TRADE when no supported opportunity exists. Do not invent probabilities, account permissions or facts. '
-          + (nonempty(input.jevInstructions) ? `Contextual question: ${input.jevInstructions}. ` : '')
+          + (nonempty(input.decisionInstructions) ? `Contextual question: ${input.decisionInstructions}. ` : '')
           + 'Apply the same evidence standard to both directions. currentCandle is an unclosed snapshot, separate from closed candles and features; it cannot establish a confirmed breakout. Agent opinion and trading authorization are excluded from state.',
         criteria: {
           LONG: 'Evidence supports a long-side opportunity', SHORT: 'Evidence supports a short-side opportunity',
@@ -258,11 +258,11 @@ function computePlan(input, now) {
 }
 
 /** Injectable config/evaluator/clock keep offline validation isolated from .env and network. */
-export async function evaluateFutures(input, { provider = 'auto', runtimeConfig, evaluateImpl = evaluateSystemOne, now = Date.now } = {}) {
+export async function evaluateFutures(input, { provider = 'auto', model = null, decisionProvider = null, baseUrl = null, runtimeConfig, evaluateImpl = evaluateDecision, now = Date.now } = {}) {
   const current = typeof now === 'function' ? now() : now;
   if (!Number.isFinite(current)) return invalid('invalid_input', 'Invalid evaluation clock.');
   if (!object(input) || !/^[A-Z0-9]{2,30}$/.test(input.symbol ?? '')) return invalid('invalid_input', 'A valid symbol is required.');
-  if (!['auto', 'agent', 'jev'].includes(provider)) return invalid('invalid_provider', 'provider must be auto, agent or jev.');
+  if (!['auto', 'agent', 'decision'].includes(provider)) return invalid('invalid_provider', 'provider must be auto, agent or decision.');
   const agentFailure = validateAgent(input, current);
   if (agentFailure) return agentFailure;
   const evidence = normalizeEvidence(input, current);
@@ -273,8 +273,8 @@ export async function evaluateFutures(input, { provider = 'auto', runtimeConfig,
   const output = {
     schemaVersion: 1, success: true, status: 'evaluated', symbol: input.symbol,
     evaluatedAt: iso(current), observedAt: evidence.observedAt,
-    agentAssessment: { ...input.agentAssessment }, jevAssessment: null,
-    providerUsed: 'agent', jevStatus: 'not_requested', direction: input.agentAssessment.direction,
+    agentAssessment: { ...input.agentAssessment }, decisionAssessment: null,
+    providerUsed: 'agent', decisionStatus: 'not_requested', direction: input.agentAssessment.direction,
     setupType: input.agentAssessment.setupType ?? null, rationale: input.agentAssessment.rationale,
     counterEvidence: input.agentAssessment.counterEvidence, invalidations: input.agentAssessment.invalidations,
     probabilitySource: 'agent_unverified_assessment', calibrated: false,
@@ -282,49 +282,62 @@ export async function evaluateFutures(input, { provider = 'auto', runtimeConfig,
     readyForHumanApproval: false, authorizationRequired: true
   };
   // Deterministic Agent-only use does not even load model credentials.
-  const config = provider === 'agent' ? null : runtimeConfig ?? getConfig();
-  if (provider === 'jev' && !nonempty(config?.apiKey)) {
-    return { ...output, success: false, status: 'jev_not_configured', jevStatus: 'disabled_no_key' };
+  const configOverrides = {};
+  if (nonempty(model)) configOverrides.model = model.trim();
+  if (nonempty(decisionProvider)) configOverrides.provider = decisionProvider.trim();
+  if (nonempty(baseUrl)) configOverrides.baseUrl = baseUrl.trim();
+  const config = provider === 'agent' ? null : runtimeConfig ?? getConfig(configOverrides);
+  const configEnabled = Boolean(config && (config.enabled !== undefined ? config.enabled : (nonempty(config.apiKey) || nonempty(config.endpoint))));
+  if (provider === 'decision' && !configEnabled) {
+    return { ...output, success: false, status: 'decision_not_configured', decisionStatus: 'disabled_not_configured' };
   }
-  if (provider === 'auto' && !nonempty(config?.apiKey)) output.jevStatus = 'disabled_no_key';
-  if (provider !== 'agent' && nonempty(config?.apiKey)) {
+  if (provider === 'auto' && !configEnabled) output.decisionStatus = 'disabled_not_configured';
+  if (provider !== 'agent' && configEnabled) {
     try {
-      const result = await evaluateImpl({ ...buildJevPayload(input, evidence), runtimeConfig: config });
+      const result = await evaluateImpl({
+        ...buildDecisionPayload(input, evidence),
+        ...(nonempty(model) ? { model: model.trim() } : {}),
+        ...(nonempty(decisionProvider) ? { provider: decisionProvider.trim() } : {}),
+        ...(nonempty(baseUrl) ? { baseUrl: baseUrl.trim() } : {}),
+        runtimeConfig: config
+      });
       if (!object(result) || result.metrics?.isMock === true || result.isMock === true || /mock/i.test(result.model ?? '')) {
-        return { ...output, success: false, status: 'mock_or_invalid_jev_result', jevStatus: 'invalid_result' };
+        return { ...output, success: false, status: 'mock_or_invalid_decision_result', decisionStatus: 'invalid_result' };
       }
       const answer = result.answers?.direction;
-      const confidence = answer?.confidence;
+      const confidence = answer?.confidence ?? null;
       if (!object(answer) || answer.type !== 'choice' || !DIRECTIONS.includes(answer.choice)
-        || typeof confidence !== 'number' || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
-        return { ...output, success: false, status: 'invalid_jev_result', jevStatus: 'invalid_result' };
+        || (confidence !== null && (typeof confidence !== 'number' || !Number.isFinite(confidence) || confidence < 0 || confidence > 1))) {
+        return { ...output, success: false, status: 'invalid_decision_result', decisionStatus: 'invalid_result' };
       }
       if (!object(answer.probabilities) || Object.keys(answer.probabilities).length !== DIRECTIONS.length
         || DIRECTIONS.some(key => typeof answer.probabilities[key] !== 'number' || !Number.isFinite(answer.probabilities[key]) || answer.probabilities[key] < 0 || answer.probabilities[key] > 1)
-        || Math.abs(Object.values(answer.probabilities).reduce((sum, value) => sum + value, 0) - 1) > 0.001
-        || answer.probabilities[answer.choice] + 1e-10 < Math.max(...Object.values(answer.probabilities))) {
-        return { ...output, success: false, status: 'invalid_jev_result', jevStatus: 'invalid_result' };
+        || Math.abs(Object.values(answer.probabilities).reduce((sum, value) => sum + value, 0) - 1) > 0.01
+        || answer.probabilities[answer.choice] + 1e-6 < Math.max(...Object.values(answer.probabilities))) {
+        return { ...output, success: false, status: 'invalid_decision_result', decisionStatus: 'invalid_result' };
       }
-      output.jevAssessment = { direction: answer.choice, confidence: confidence ?? null,
-        probabilities: answer.probabilities ?? null, source: nonempty(result.model) ? result.model : nonempty(config.model) ? config.model : 'Jev',
-        evaluatedAt: iso(current), calibrated: false, probabilitySource: 'jev_unverified_judgment' };
-      output.providerUsed = 'agent+jev';
-      output.jevStatus = 'evaluated';
-      output.probabilitySource = 'agent_and_jev_unverified_judgments';
+      output.decisionAssessment = { direction: answer.choice, confidence,
+        probabilities: answer.probabilities ?? null,
+        source: nonempty(result.model) ? result.model : nonempty(config.model) ? config.model : 'decision_model',
+        provider: nonempty(result.provider) ? result.provider : nonempty(config.provider) ? config.provider : null,
+        evaluatedAt: iso(current), calibrated: false, probabilitySource: 'decision_unverified_judgment' };
+      output.providerUsed = 'agent+decision';
+      output.decisionStatus = 'evaluated';
+      output.probabilitySource = 'agent_and_decision_unverified_judgments';
       if (answer.choice !== output.direction) {
         output.status = 'assessment_conflict';
         output.direction = 'WAIT';
         output.setupType = null;
-        output.missingData.push('resolve_agent_jev_direction_conflict');
+        output.missingData.push('resolve_agent_decision_direction_conflict');
       }
     } catch (error) {
-      output.jevStatus = 'failed';
-      output.jevErrorCode = nonempty(error?.code) ? error.code : 'JEV_EVALUATION_FAILED';
+      output.decisionStatus = 'failed';
+      output.decisionErrorCode = nonempty(error?.code) ? error.code : 'DECISION_EVALUATION_FAILED';
       if (provider !== 'auto' || !NETWORK_ERRORS.has(error?.code)) {
-        return { ...output, success: false, status: 'jev_evaluation_failed' };
+        return { ...output, success: false, status: 'decision_evaluation_failed' };
       }
       output.status = 'agent_fallback_network_error';
-      output.jevStatus = 'network_failure_agent_fallback';
+      output.decisionStatus = 'network_failure_agent_fallback';
     }
   }
   const completed = typeof now === 'function' ? now() : now;
@@ -349,14 +362,14 @@ export async function evaluateFutures(input, { provider = 'auto', runtimeConfig,
 export async function runCli(args, { stdin = process.stdin, stdout = process.stdout, stderr = process.stderr, ...dependencies } = {}) {
   try {
     if (args.length === 0 || args.includes('--help') || args.includes('-h')) {
-      stdout.write('Read-only futures assessment\n--evaluate (--stdin | --file PATH) [--provider auto|agent|jev]\n--describe-input\nNo trading requests or ledger writes.\n');
+      stdout.write('Read-only futures assessment\n--evaluate (--stdin | --file PATH) [--provider auto|agent|decision] [--model MODEL] [--decision-provider ADAPTER] [--base-url URL]\n--describe-input\nNo trading requests or ledger writes.\n');
       return 0;
     }
     if (args.length === 1 && args[0] === '--describe-input') {
       stdout.write(JSON.stringify(INPUT_CONTRACT, null, 2) + '\n');
       return 0;
     }
-    let file, provider = 'auto', useStdin = false, evaluate = false;
+    let file, provider = 'auto', model = null, decisionProvider = null, baseUrl = null, useStdin = false, evaluate = false;
     const seen = new Set();
     for (let index = 0; index < args.length; index++) {
       const flag = args[index];
@@ -364,18 +377,21 @@ export async function runCli(args, { stdin = process.stdin, stdout = process.std
       seen.add(flag);
       if (flag === '--evaluate') evaluate = true;
       else if (flag === '--stdin') useStdin = true;
-      else if (flag === '--file' || flag === '--provider') {
+      else if (flag === '--file' || flag === '--provider' || flag === '--model' || flag === '--decision-provider' || flag === '--base-url') {
         const value = args[++index];
         if (!value || value.startsWith('--')) throw new Error(`Missing value for ${flag}`);
         if (flag === '--file') file = value;
-        else provider = value;
+        else if (flag === '--provider') provider = value;
+        else if (flag === '--model') model = value;
+        else if (flag === '--decision-provider') decisionProvider = value;
+        else baseUrl = value;
       } else throw new Error(`Unsupported flag: ${flag}`);
     }
     if (!evaluate || (useStdin ? 1 : 0) + (file ? 1 : 0) !== 1) throw new Error('Use --evaluate with exactly one of --stdin or --file PATH.');
     let text;
     if (file) text = await fs.readFile(file, 'utf8');
     else { text = ''; for await (const chunk of stdin) { text += chunk; if (text.length > 10_000_000) throw new Error('Input exceeds 10 MB.'); } }
-    const output = await evaluateFutures(JSON.parse(text), { ...dependencies, provider });
+    const output = await evaluateFutures(JSON.parse(text), { ...dependencies, provider, model, decisionProvider, baseUrl });
     stdout.write(JSON.stringify(output, null, 2) + '\n');
     return output.success ? 0 : 1;
   } catch {

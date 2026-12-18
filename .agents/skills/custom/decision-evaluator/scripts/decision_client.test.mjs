@@ -1,0 +1,442 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  DEFAULT_MODEL,
+  MODEL_CATALOG,
+  listKnownModels,
+  lookupCatalogModel,
+  resolveDecisionConfig,
+  validateAndNormalizePayload,
+  flattenInstructions,
+  buildAdapterRequest,
+  normalizeAdapterResponse,
+  mockEvaluate,
+  evaluateDecision
+} from './decision_client.mjs';
+
+const sampleQuestions = {
+  is_bullish: { type: 'noul', instructions: 'Is BTC bullish?' },
+  stance: {
+    type: 'choice',
+    instructions: { question: 'Pick stance', goal: 'Neutral review', inputs: 'Use price and volume.' },
+    criteria: { LONG: 'Bullish setup', SHORT: 'Bearish setup', WAIT: 'Unclear' }
+  },
+  risk: {
+    type: 'score',
+    instructions: 'Rate risk level',
+    criteria: ['Low', 'Medium', 'High']
+  }
+};
+
+test('resolveDecisionConfig defaults, enablement isolation, and security checks', () => {
+  const empty = resolveDecisionConfig({});
+  assert.equal(empty.enabled, false);
+  assert.equal(empty.model, DEFAULT_MODEL);
+  assert.equal(empty.provider, 'gemini');
+  assert.equal(empty.protocol, 'gemini_native');
+  assert.equal(empty.endpoint, 'https://generativelanguage.googleapis.com/v1beta/decisions');
+
+  // Inherited process-level API key must NOT silently enable calls when project .env is unconfigured.
+  const inheritedOnly = resolveDecisionConfig({}, {
+    DECISION_API_KEY: 'offline-process-key',
+    DECISION_ENDPOINT: 'https://proxy.example.com/v1/decisions'
+  });
+  assert.equal(inheritedOnly.enabled, false);
+  assert.equal(inheritedOnly.apiKey, '');
+
+  // Project .env key enables remote calls; DECISION_ENABLED=false disables even with key.
+  const enabledByFile = resolveDecisionConfig({ DECISION_API_KEY: 'offline-file-key' });
+  assert.equal(enabledByFile.enabled, true);
+  assert.equal(enabledByFile.apiKey, 'offline-file-key');
+
+  const disabledByFlag = resolveDecisionConfig({ DECISION_API_KEY: 'offline-file-key', DECISION_ENABLED: 'false' });
+  assert.equal(disabledByFlag.enabled, false);
+
+  // Process-level DECISION_MODEL and DECISION_BASE_URL override file values when project .env enables it.
+  const envOverride = resolveDecisionConfig(
+    { DECISION_API_KEY: 'offline-file-key', DECISION_MODEL: 'models/gemini-decision-1', DECISION_BASE_URL: 'https://file.example' },
+    { DECISION_MODEL: 'openrouter/liquid/d1.3-ultra', DECISION_BASE_URL: 'https://proc.example' }
+  );
+  assert.equal(envOverride.enabled, true);
+  assert.equal(envOverride.model, 'openrouter/liquid/d1.3-ultra');
+  assert.equal(envOverride.endpoint, 'https://proc.example/v1/decisions');
+});
+
+test('resolveDecisionConfig Magpie loopback routing across Gemini, Clef, Nemotron, and OpenRouter', () => {
+  const magpieBase = { DECISION_BASE_URL: 'http://127.0.0.1:3425' };
+
+  const gem = resolveDecisionConfig({ ...magpieBase, DECISION_MODEL: 'models/gemini-decision-2' });
+  assert.equal(gem.enabled, true);
+  assert.equal(gem.isLoopback, true);
+  assert.equal(gem.requiresApiKey, false);
+  assert.equal(gem.protocol, 'decisions_map');
+  assert.equal(gem.endpoint, 'http://127.0.0.1:3425/v1/decisions');
+
+  const cfPrefixed = resolveDecisionConfig({ ...magpieBase, DECISION_MODEL: 'cloudflare-workers-ai/@cf/cloudflare/clef-flash' });
+  assert.equal(cfPrefixed.endpoint, 'http://127.0.0.1:3425/v1/decisions');
+  assert.equal(cfPrefixed.effectiveModel, '@cf/cloudflare/clef-flash');
+
+  const nvSystemOne = resolveDecisionConfig({ ...magpieBase, DECISION_MODEL: 'nvidia/nemotron-3.5-decision-8b' });
+  assert.equal(nvSystemOne.protocol, 'nvidia_nim');
+  assert.equal(nvSystemOne.endpoint, 'http://127.0.0.1:3425/v1/magpie/native/nvidia/v1/systemone');
+  assert.equal(nvSystemOne.effectiveModel, 'nvidia/nemotron-3.5-decision-8b');
+
+  const nvDoublePrefix = resolveDecisionConfig({ ...magpieBase, DECISION_MODEL: 'nvidia/nvidia/nemotron-3.5-decision-8b' });
+  assert.equal(nvDoublePrefix.effectiveModel, 'nvidia/nemotron-3.5-decision-8b');
+
+  const nvOpenai = resolveDecisionConfig({ ...magpieBase, DECISION_MODEL: 'nvidia/nemotron-3.5-decision-8b', DECISION_PROVIDER: 'openai' });
+  assert.equal(nvOpenai.protocol, 'openai_decisions');
+  assert.equal(nvOpenai.endpoint, 'http://127.0.0.1:3425/v1/magpie/native/nvidia/v1/decisions');
+
+  const orNemotron = resolveDecisionConfig({ ...magpieBase, DECISION_MODEL: 'openrouter/nvidia/nemotron-3.5-decision-8b' });
+  assert.equal(orNemotron.protocol, 'decisions_map');
+  assert.equal(orNemotron.endpoint, 'http://127.0.0.1:3425/v1/decisions');
+});
+
+test('validateAndNormalizePayload handles self-healing, predicate alias, array questions, and levels', () => {
+  const legacy = validateAndNormalizePayload({
+    input: { price: 100 },
+    questions: [
+      { name: 'ok', type: 'predicate', instructions: 'Good?' },
+      {
+        name: 'pick',
+        type: 'choice',
+        instructions: { question: 'Which?', criteria: { a: 'Alpha', b: 'Beta' } }
+      },
+      {
+        name: 'grade',
+        type: 'score',
+        instructions: 'Score it',
+        levels: [{ label: 'low', description: 'Low risk' }, { label: 'high', description: 'High risk' }]
+      }
+    ]
+  });
+
+  assert.deepEqual(legacy.state, { price: 100 });
+  assert.equal(legacy.questions.ok.type, 'noul');
+  assert.deepEqual(legacy.questions.pick.criteria, { a: 'Alpha', b: 'Beta' });
+  assert.deepEqual(legacy.questions.grade.criteria, ['Low risk', 'High risk']);
+});
+
+test('buildAdapterRequest builds wire-accurate payloads for all 5 protocols', () => {
+  const norm = validateAndNormalizePayload({
+    state: { symbol: 'BTCUSDT', price: 100000 },
+    questions: sampleQuestions
+  });
+
+  // 1. gemini_native
+  const gemCfg = resolveDecisionConfig({ DECISION_API_KEY: 'gk', DECISION_MODEL: 'models/gemini-decision-2' });
+  const gemReq = buildAdapterRequest(norm, gemCfg);
+  assert.equal(gemReq.headers['x-goog-api-key'], 'gk');
+  assert.equal(gemReq.body.model, 'gemini-decision-2');
+  assert.equal(typeof gemReq.body.input, 'string');
+  assert.equal(typeof gemReq.body.questions.stance.instructions, 'string');
+  assert.match(gemReq.body.questions.stance.instructions, /Question: Pick stance/);
+
+  // 2. decisions_map with Gemini model flattens structured instructions and stringifies object state
+  const magpieGemCfg = resolveDecisionConfig({ DECISION_BASE_URL: 'http://127.0.0.1:3425', DECISION_MODEL: 'models/gemini-decision-2' });
+  const magpieGemReq = buildAdapterRequest(norm, magpieGemCfg);
+  assert.equal(typeof magpieGemReq.body.state, 'string');
+  assert.equal(typeof magpieGemReq.body.questions.stance.instructions, 'string');
+
+  // 3. decisions_map with Clef preserves object state and structured instructions
+  const magpieClefCfg = resolveDecisionConfig({ DECISION_BASE_URL: 'http://127.0.0.1:3425', DECISION_MODEL: '@cf/cloudflare/clef' });
+  const magpieClefReq = buildAdapterRequest(norm, magpieClefCfg);
+  assert.deepEqual(magpieClefReq.body.state, { symbol: 'BTCUSDT', price: 100000 });
+  assert.deepEqual(magpieClefReq.body.questions.stance.instructions, sampleQuestions.stance.instructions);
+
+  // 4. openai_decisions uses array questions, predicate, choices, levels.label
+  const oaiCfg = resolveDecisionConfig({ DECISION_API_KEY: 'ok', DECISION_MODEL: 'gpt-6-luna', DECISION_PROVIDER: 'openai' });
+  const oaiReq = buildAdapterRequest(norm, oaiCfg);
+  assert.equal(oaiReq.body.model, 'gpt-6-luna');
+  assert.ok(Array.isArray(oaiReq.body.questions));
+  assert.equal(oaiReq.body.questions[0].type, 'predicate');
+  assert.deepEqual(oaiReq.body.questions[1].choices[0], { value: 'LONG', description: 'Bullish setup' });
+  assert.deepEqual(oaiReq.body.questions[2].levels[0], { label: '0', description: 'Low' });
+
+  // 5. cloudflare_native
+  const cfCfg = resolveDecisionConfig({
+    DECISION_API_KEY: 'cfk',
+    DECISION_MODEL: '@cf/cloudflare/clef-flash',
+    DECISION_PROVIDER: 'cloudflare',
+    DECISION_ACCOUNT_ID: 'acc-123'
+  });
+  const cfReq = buildAdapterRequest(norm, cfCfg);
+  assert.equal(cfReq.url, 'https://api.cloudflare.com/client/v4/accounts/acc-123/ai/run/@cf/cloudflare/clef-flash');
+  assert.equal(cfReq.headers.Authorization, 'Bearer cfk');
+
+  // 6. nvidia_nim
+  const nvCfg = resolveDecisionConfig({ DECISION_API_KEY: 'nvk', DECISION_MODEL: 'nvidia/nemotron-3.5-decision-8b' });
+  const nvReq = buildAdapterRequest(norm, nvCfg);
+  assert.equal(nvReq.url, 'https://integrate.api.nvidia.com/v1/systemone');
+  assert.equal(nvReq.body.model, 'nvidia/nemotron-3.5-decision-8b');
+});
+
+test('normalizeAdapterResponse normalizes all 5 protocols and rejects invalid outputs', () => {
+  const norm = validateAndNormalizePayload({ state: 'BTC', questions: sampleQuestions });
+
+  // OpenAI array response
+  const oaiOut = normalizeAdapterResponse(
+    {
+      model: 'gpt-6-luna',
+      answers: [
+        { name: 'is_bullish', type: 'predicate', probability: 0.88 },
+        {
+          name: 'stance',
+          type: 'choice',
+          selected: 'LONG',
+          probabilities: [
+            { value: 'LONG', probability: 0.85 },
+            { value: 'SHORT', probability: 0.05 },
+            { value: 'WAIT', probability: 0.10 }
+          ],
+          confidence: 0.85
+        },
+        {
+          name: 'risk',
+          type: 'score',
+          score: 0.9,
+          probabilities: [
+            { value: 0, label: '0', probability: 0.3 },
+            { value: 1, label: '1', probability: 0.5 },
+            { value: 2, label: '2', probability: 0.2 }
+          ],
+          confidence: 0.5
+        }
+      ],
+      usage: { prompt_tokens: 1000000, completion_tokens: 0 }
+    },
+    norm,
+    { provider: 'openai', protocol: 'openai_decisions', model: 'gpt-6-luna' },
+    { latencyMs: 42 }
+  );
+  assert.equal(oaiOut.answers.is_bullish.noul, 0.88);
+  assert.equal(oaiOut.answers.is_bullish.confidence, null);
+  assert.equal(oaiOut.answers.stance.choice, 'LONG');
+  assert.equal(oaiOut.answers.risk.score, 0.9);
+  assert.equal(oaiOut.metrics.costUsd, 0.1);
+  assert.equal(oaiOut.metrics.costSource, 'catalog_estimate');
+
+  // Cloudflare native response (noul without confidence, choice.selected)
+  const cfOut = normalizeAdapterResponse(
+    {
+      success: true,
+      result: {
+        is_bullish: { value: true, probability: 0.92 },
+        stance: { selected: 'LONG', probabilities: { LONG: 0.9, SHORT: 0.05, WAIT: 0.05 }, confidence: 0.88 },
+        risk: { probability_weighted_score: 1.1, probabilities: { '0': 0.2, '1': 0.5, '2': 0.3 }, confidence: 0.4 }
+      }
+    },
+    norm,
+    { provider: 'cloudflare', protocol: 'cloudflare_native', model: '@cf/cloudflare/clef-flash' },
+    { latencyMs: 25 }
+  );
+  assert.equal(cfOut.answers.is_bullish.noul, 0.92);
+  assert.equal(cfOut.answers.stance.choice, 'LONG');
+  assert.equal(cfOut.answers.risk.score, 1.1);
+
+  // Reject inconsistent choice probabilities (chosen option not argmax)
+  assert.throws(
+    () =>
+      normalizeAdapterResponse(
+        {
+          answers: {
+            is_bullish: { type: 'noul', noul: 0.5 },
+            stance: { type: 'choice', choice: 'SHORT', probabilities: { LONG: 0.8, SHORT: 0.1, WAIT: 0.1 }, confidence: 0.8 },
+            risk: { type: 'score', score: 1, probabilities: { '0': 0.2, '1': 0.6, '2': 0.2 }, confidence: 0.6 }
+          }
+        },
+        norm,
+        { provider: 'magpie', protocol: 'decisions_map', model: 'clef' }
+      ),
+    err => err.code === 'DECISION_API_RESPONSE_INVALID'
+  );
+
+  // Reject Gemini prompt_feedback block
+  assert.throws(
+    () =>
+      normalizeAdapterResponse(
+        { prompt_feedback: { block_reason: 'SAFETY' }, answers: {} },
+        norm,
+        { provider: 'gemini', protocol: 'gemini_native', model: 'gemini-decision-2' }
+      ),
+    err => err.code === 'DECISION_API_BLOCKED'
+  );
+});
+
+test('evaluateDecision rejects insecure HTTP for non-loopback, isolates mock, and never leaks error bodies', async () => {
+  await assert.rejects(
+    evaluateDecision({
+      state: 'test',
+      questions: { ok: { type: 'noul', instructions: 'Ok?' } },
+      runtimeConfig: {
+        enabled: true,
+        apiKey: 'offline-test-key',
+        endpoint: 'http://remote.example.com/v1/decisions'
+      },
+      fetchImpl: async () => assert.fail('must reject insecure http before fetch')
+    }),
+    err => err.code === 'DECISION_CONFIG_INSECURE_ENDPOINT'
+  );
+
+  // Remote HTTP error body containing secrets must not leak into error message
+  await assert.rejects(
+    evaluateDecision({
+      state: 'test',
+      questions: { ok: { type: 'noul', instructions: 'Ok?' } },
+      runtimeConfig: {
+        enabled: true,
+        apiKey: 'offline-test-key',
+        endpoint: 'https://remote.example.com/v1/decisions',
+        model: 'models/gemini-decision-2'
+      },
+      fetchImpl: async () => new Response('leak: offline-test-key', { status: 401 })
+    }),
+    err => {
+      assert.equal(err.code, 'DECISION_API_HTTP_ERROR');
+      assert.doesNotMatch(err.message, /offline-test-key/);
+      return true;
+    }
+  );
+
+  // Explicit mock
+  const mocked = mockEvaluate({
+    state: 'test',
+    questions: { ok: { type: 'noul', instructions: 'Ok?' } }
+  });
+  assert.equal(mocked.metrics.isMock, true);
+  assert.equal(mocked.metrics.costSource, 'mock');
+  assert.equal(mocked.answers.ok.noul, 0.5);
+});
+
+test('MODEL_CATALOG and listKnownModels expose all primary decision models', () => {
+  const catalog = listKnownModels();
+  assert.ok(catalog.length >= 10);
+  assert.ok(MODEL_CATALOG.some(m => m.id === 'models/gemini-decision-2'));
+  assert.ok(lookupCatalogModel('google/gemini-decision-2-20261215')?.id === 'models/gemini-decision-2');
+  assert.ok(lookupCatalogModel('openrouter/nvidia/nemotron-3.5-decision-8b')?.id === 'nvidia/nemotron-3.5-decision-8b');
+  assert.ok(lookupCatalogModel('@cf/cloudflare/clef-flash')?.id === '@cf/cloudflare/clef-flash');
+  assert.ok(lookupCatalogModel('openrouter/cloudflare/clef-2')?.id === 'openrouter/cloudflare/clef-2');
+  assert.ok(lookupCatalogModel('liquid/d1.3-ultra')?.id === 'openrouter/liquid/d1.3-ultra');
+});
+
+test('flattenInstructions handles strings, structured objects, and multimodal arrays', () => {
+  assert.equal(flattenInstructions('plain'), 'plain');
+  assert.equal(
+    flattenInstructions({ question: 'Q?', goal: 'G', inputs: 'I', criteria: { a: '1' } }),
+    'Question: Q?\nGoal: G\nInputs: I'
+  );
+  const mm = [{ type: 'text', text: 'Analyze chart' }, { type: 'image', uri: 'https://example.com/a.png' }];
+  assert.deepEqual(flattenInstructions(mm), mm);
+});
+
+test('Round 12 audit regression: overrides.model precedence, malformed baseUrl, strict array keys, wrapped result.answers, and CF aliases', async () => {
+  // 1. overrides.model beats fileEnv and runtimeEnv DECISION_MODEL and re-infers provider/protocol
+  const overridden = resolveDecisionConfig(
+    { DECISION_API_KEY: 'offline-file-key', DECISION_MODEL: 'models/gemini-decision-2' },
+    { DECISION_MODEL: 'models/gemini-decision-1' },
+    { model: 'nvidia/nemotron-3.5-decision-8b' }
+  );
+  assert.equal(overridden.model, 'nvidia/nemotron-3.5-decision-8b');
+  assert.equal(overridden.provider, 'nvidia');
+  assert.equal(overridden.protocol, 'nvidia_nim');
+  assert.equal(overridden.endpoint, 'https://integrate.api.nvidia.com/v1/systemone');
+
+  // 2. Malformed baseUrl with provider=magpie rejects with DECISION_CONFIG_INVALID_ENDPOINT (not uncaught TypeError)
+  const malformedCfg = resolveDecisionConfig(
+    { DECISION_ENABLED: 'true', DECISION_PROVIDER: 'magpie', DECISION_BASE_URL: 'not-a-valid-url' }
+  );
+  assert.equal(malformedCfg.endpoint, 'not-a-valid-url');
+  await assert.rejects(
+    evaluateDecision({
+      state: 'test',
+      questions: { ok: { type: 'noul', instructions: 'Ok?' } },
+      runtimeConfig: malformedCfg,
+      fetchImpl: async () => assert.fail('must not fetch malformed URL')
+    }),
+    err => err.code === 'DECISION_CONFIG_INVALID_ENDPOINT'
+  );
+
+  // 3. normalizeAdapterResponse rejects unrecognized label/value in array probabilities (no silent String(i) fallback)
+  const norm = validateAndNormalizePayload({ state: 'BTC', questions: sampleQuestions });
+  assert.throws(
+    () =>
+      normalizeAdapterResponse(
+        {
+          answers: [
+            { name: 'is_bullish', type: 'predicate', probability: 0.7 },
+            {
+              name: 'stance',
+              type: 'choice',
+              choice: 'LONG',
+              probabilities: [
+                { value: 'LONG', probability: 0.7 },
+                { value: 'SHORT', probability: 0.2 },
+                { value: 'WAIT', probability: 0.1 }
+              ]
+            },
+            {
+              name: 'risk',
+              type: 'score',
+              score: 1.0,
+              probabilities: [
+                { label: '0', probability: 0.3 },
+                { label: 'bogus_label', probability: 0.4 },
+                { label: '2', probability: 0.3 }
+              ]
+            }
+          ]
+        },
+        norm,
+        { provider: 'openai', protocol: 'openai_decisions', model: 'gpt-6-luna' }
+      ),
+    err => err.code === 'DECISION_API_RESPONSE_INVALID'
+  );
+
+  // 4. normalizeAdapterResponse unwraps wrapped result.answers when it is an array
+  const wrappedArr = normalizeAdapterResponse(
+    {
+      success: true,
+      result: {
+        answers: [
+          { name: 'is_bullish', type: 'predicate', probability: 0.75 },
+          {
+            name: 'stance',
+            type: 'choice',
+            choice: 'LONG',
+            probabilities: [
+              { value: 'LONG', probability: 0.8 },
+              { value: 'SHORT', probability: 0.1 },
+              { value: 'WAIT', probability: 0.1 }
+            ]
+          },
+          {
+            name: 'risk',
+            type: 'score',
+            score: 1.0,
+            probabilities: [
+              { label: '0', probability: 0.2 },
+              { label: '1', probability: 0.6 },
+              { label: '2', probability: 0.2 }
+            ]
+          }
+        ]
+      }
+    },
+    norm,
+    { provider: 'cloudflare', protocol: 'cloudflare_native', model: '@cf/cloudflare/clef' }
+  );
+  assert.equal(wrappedArr.answers.is_bullish.noul, 0.75);
+  assert.equal(wrappedArr.answers.stance.choice, 'LONG');
+  assert.equal(wrappedArr.answers.risk.score, 1.0);
+
+  // 5. Cloudflare native endpoint strips cloudflare-workers-ai/ and cloudflare-jev/ prefixes
+  const cfAlias = resolveDecisionConfig({
+    DECISION_API_KEY: 'cfk',
+    DECISION_PROVIDER: 'cloudflare',
+    DECISION_ACCOUNT_ID: 'acc-999',
+    DECISION_MODEL: 'cloudflare-workers-ai/@cf/cloudflare/clef'
+  });
+  assert.equal(cfAlias.endpoint, 'https://api.cloudflare.com/client/v4/accounts/acc-999/ai/run/@cf/cloudflare/clef');
+  assert.equal(cfAlias.effectiveModel, '@cf/cloudflare/clef');
+});

@@ -70,7 +70,7 @@ node scripts/binance_unified.js cancel-all-algos <symbol> [LONG|SHORT]
 
 多标的、多来源、复杂事件、证据冲突或上下文累积时，自主分工技术结构核查、外部事件搜索及方向反证。传递最小快照和新上下文，子 Agent 返回来源 URL、时间、事实、推断与未知项，主 Agent 复核关键证据并解决分歧。按搜索、CLI/API 等实际工具需求选择子 Agent，不能全部限制为只有搜索权限的 research 模式。客户端缺乏能力时如实说明，必要证据不足时等待。
 
-项目 .env 配置 Jev Key 时，Agent 按概率、风险、异常和证据冲突等情景自主调用；无 Key 时继续 Agent 与子 Agent 分析。模型意见、深度比、大户多空比或链上聪明钱数据都需要结合其来源和适用市场解释。链上流向与 CEX 成交应分别核对，不能凭单一指标声称支撑位可靠。
+项目 .env 启用决策模型配置时，Agent 按概率、风险、异常和证据冲突等情景自主调用；未启用时继续 Agent 与子 Agent 分析。模型意见、深度比、大户多空比或链上聪明钱数据都需要结合其来源和适用市场解释。链上流向与 CEX 成交应分别核对，不能凭单一指标声称支撑位可靠。
 
 交易计划须明确损失预算、退出条件和必要保护。实际成交数量、均价与费用变化后重算风险；保护失败、部分成交、剩余挂单和不确定提交分别核对。合约开仓、保护失败补偿以及可信归零后清理保护的具体规则见第 6 节。
 
@@ -112,7 +112,7 @@ sentiment 的 openInterest 是当前接口快照；openInterestChange 是最近�
 
 基础数据优先批量获取，K 线最多 5 个并发任务；入围后再取完整深度、账户与实际成本。部分失败不能包装成没有机会。
 
-### 永续多空情景与可选 Jev 评估
+### 永续多空情景与可选决策模型评估
 
 | 情景 | 入场证据 | 反证 |
 |---|---|---|
@@ -125,18 +125,18 @@ sentiment 的 openInterest 是当前接口快照；openInterestChange 是最近�
 
 无法解决冲突时输出 WAIT 并说明条件，或 NO_TRADE 说明证据/优势/约束不足；两者必须显式提供 setupType:null。特征与情景不自动产生未经校准的胜率。
 
-项目 .env 有非空 TYPESAFE_API_KEY 时按情景自主调用 Jev，无需用户逐次点名；无 Key 时继续 Agent 与子 Agent 分析。保留 TYPESAFE_ENDPOINT > TYPESAFE_BASE_URL + /systemone（只填域名时补 /v1） > 官方地址，模型默认 jev-latest。
+项目 .env 启用决策模型（非空 DECISION_API_KEY 或本机回环网关 DECISION_BASE_URL / DECISION_ENDPOINT，且 DECISION_ENABLED 不为 false）时按情景自主调用，无需用户逐次点名；未启用时继续 Agent 与子 Agent 分析。地址与协议优先级遵循 `DECISION_ENDPOINT` > `DECISION_BASE_URL` > 按 `DECISION_PROVIDER` / `DECISION_MODEL` 自动解析，默认模型 `models/gemini-decision-2`。
 
 ```bash
 node scripts/futures_evaluator.mjs --evaluate --stdin --provider auto
 node scripts/futures_evaluator.mjs --evaluate --file tmp/futures-analysis.json --provider agent
 ```
 
-评估入口只读。输入真实特征、时间、Agent 方向/情景、依据/反证/失效条件/有效期、入场/止损/止盈/数量及已知风险与成本；输出原始 Agent/Jev 判断、provider、Jev 状态、方向、计划、缺失数据、风险检查及 readyForHumanApproval。方向冲突须解决后再交付审批，不平均意见。服务故障仅在已有合法 Agent 判断时显式回退；非法模型输出与 Mock 不生成真实建议。
+评估入口只读。输入真实特征、时间、Agent 方向/情景、依据/反证/失效条件/有效期、入场/止损/止盈/数量及已知风险与成本；输出原始 Agent/决策模型判断、provider、decisionStatus、方向、计划、缺失数据、风险检查及 readyForHumanApproval。方向冲突须解决后再交付审批，不平均意见。服务故障仅在已有合法 Agent 判断时显式回退；非法模型输出与 Mock 不生成真实建议。
 
-输入契约通过 futures_evaluator.mjs --describe-input 获取；扫描证据、成本及执行快照默认在 15 分钟内，Agent 判断必须显式有效期且不得早于证据。缺必要风险、成本或执行资料可继续分析，但 readyForHumanApproval=false。auto 仅对网络超时/连接失败公开回退，HTTP 拒绝、非法输出与 Mock 不回退；显式 jev 模式失败即报告。
+输入契约通过 futures_evaluator.mjs --describe-input 获取；扫描证据、成本及执行快照默认在 15 分钟内，Agent 判断必须显式有效期且不得早于证据。缺必要风险、成本或执行资料可继续分析，但 readyForHumanApproval=false。auto 仅对网络超时/连接失败公开回退，HTTP 拒绝、非法输出与 Mock 不回退；显式 decision 模式失败即报告。
 
-扫描结果保留每周期 200 根已收盘 K 线；Jev 接收完整特征、状态、来源时间及每周期最近 8 根的最小快照，closedCandleCount 标明原数量、candleWindow 标明窗口。模型答案必须完整提供 choice 类型、方向、confidence 和四方向概率分布，概率合法且所选方向为最高概率之一；这些概率表示模型选择判断，不是赛事胜率。
+扫描结果保留每周期 200 根已收盘 K 线；决策模型接收完整特征、状态、来源时间及每周期最近 8 根的最小快照，closedCandleCount 标明原数量、candleWindow 标明窗口。模型答案必须完整提供 choice 类型、方向、可选 confidence（部分模型在 noul 等题型不返回 confidence，choice 应提供或由校验器核验分布）和四方向概率分布，概率合法且所选方向为最高概率之一；这些概率表示模型选择判断，不是赛事胜率。
 
 永续合约按入场、目标、止损和数量计算毛盈亏、已知成本、净盈亏及盈亏比；成本未知披露。不得套用预测市场二元赔付 EV 公式，或把模型观点称为已校准胜率。
 

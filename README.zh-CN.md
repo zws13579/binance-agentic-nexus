@@ -31,7 +31,7 @@ gitleaks git --log-opts=--all --redact=100 .
 
 - 公开的现货和 USDⓈ-M 市场数据、不预设多空方向的永续合约扫描器，以及以证据为导向的评估器。
 - 需要认证的账户读取，以及受保护的下单、资金划转和对账工作流。CLI 的 `--approved` / `--dry-run` 门禁仅适用于 `open-tpsl`、`redeem-earn`、`transfer-to-futures` 和 `transfer-from-futures`；其他写命令没有统一使用这组标志。所有写操作仍须获得明确的用户授权。ticker 和 reconcile 等只读命令仍可能访问生产环境。官方第三方技能有各自的行为和前置条件。
-- 可选的 Binance 官方技能和 TypeSafe 技能子模块，以及由项目维护的预测市场和币安广场工作流。
+- 可选的 Binance 官方技能子模块，以及由项目维护的预测市场、通用决策模型和币安广场工作流。
 - 可选的项目本地 `undici` 代理引导程序，用于端口代理模式。TUN 模式可直接使用 Node 的原生 `fetch`。
 
 如需在生产环境发起**只读**公开市场请求，可运行：

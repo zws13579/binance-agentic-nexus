@@ -37,11 +37,11 @@ node scripts/publish_square.mjs --file tmp/draft.txt --dry-run
 - `scripts/binance_unified.js` — CEX data, funding and protected execution CLI
 - `scripts/binance_client.mjs` — ESM
 - `scripts/futures_scanner.mjs` — Neutral perpetual facts (schema 2; no opportunity score)
-- `scripts/futures_evaluator.mjs` — Agent-led LONG/SHORT/WAIT/NO_TRADE review; optional Jev
+- `scripts/futures_evaluator.mjs` — Agent-led LONG/SHORT/WAIT/NO_TRADE review; optional decision model
 - `scripts/trade_journal.mjs` — Trade logger (disabled by default)
 - `scripts/publish_square.mjs` — Square content publisher with Browser Fill fallback
 - `scripts/proxy_bootstrap.mjs` — Proxy fallback
-- `.agents/skills/` — Official/custom skills; prediction-quant and typesafe-evaluator
+- `.agents/skills/` — Official/custom skills; prediction-quant, decision-evaluator
 - `.env` — Credentials; NEVER echo values
 
 ## Environment Variables (.env)
@@ -75,7 +75,7 @@ Variables only — values are NEVER printed:
 - Anti-Duplication: ALWAYS check existing Skills and scripts before building anything new
 - Harness portability: use CLI/JSON and adapt orchestration to available client capabilities
 - Research: use fresh-context subagents for facts/counterevidence; adapt search and CLI/API tools to tasks
-- Jev: with project .env key, autonomously use for relevant probability/risk judgments; without key, use Agent
+- Decision models: if enabled in `.env`, use for probability/risk judgments; else Agent only
 
 ## Deep Dive Docs (read on demand)
 
@@ -84,7 +84,7 @@ Variables only — values are NEVER printed:
 - `docs/sop-web3-wallet.md` — Web3 wallet operations SOP
 - `docs/troubleshooting.md` — API error codes, rate limits & network troubleshooting
 - `docs/setup-guide.md` & `docs/network-proxy.md` — Cross-environment deployment & proxy guide
-- `docs/prediction-workflow.md` — Agent collaboration and optional Jev
+- `docs/prediction-workflow.md` — Agent collaboration and optional decision models
 
 ## Agent Checklist
 

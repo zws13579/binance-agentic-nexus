@@ -5,7 +5,7 @@
  * 
  * 核心架构与设计精髓:
  * 1. 分层评估架构: 结构化输入、明确概率来源与事前风险状态。
- * 2. Agent 提供现场分析，Jev 是可选的结构化复核；统一 CLI/JSON，不依赖特定 harness。
+ * 2. Agent 提供现场分析，通用决策模型是可选的结构化复核；统一 CLI/JSON，不依赖特定 harness。
  * 3. 欧赔乘法去水只生成外部赔率基准；该基准不宣称是真实胜率或已校准概率。
  * 4. 强制人类审批闸门 (Approval Gate): 下单操作必须显式提供 --approved，杜绝私自链上越权开仓。
  * 5. 零 Demo / 零虚构数据原则 (Zero-Demo Guardrail): 严禁内置任何假赛事或模拟盘口，实战必须全量依赖现场实时数据与真实 BAW 接口。
@@ -15,7 +15,7 @@ import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { evaluateSystemOne, getConfig } from '../../typesafe-evaluator/scripts/typesafe.mjs';
+import { evaluateDecision, getConfig } from '../../decision-evaluator/scripts/decision_client.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -624,16 +624,16 @@ export async function readLiveExposure(positionLister = runBaw) {
   };
 }
 
-export function buildOpportunityAssessment(state, evalResult, { stake = null, provider = 'jev' } = {}) {
-  if (!['agent', 'jev'].includes(provider)) {
-    return assessmentFailure('invalid_provider', 'provider 必须为 agent 或 jev。');
+export function buildOpportunityAssessment(state, evalResult, { stake = null, provider = 'decision' } = {}) {
+  if (!['agent', 'decision'].includes(provider)) {
+    return assessmentFailure('invalid_provider', 'provider 必须为 agent 或 decision。');
   }
   if (provider === 'agent') {
     const failure = validateAgentAssessment(state, evalResult);
     if (failure) return failure;
   }
-  if (evalResult?.metrics?.isMock === true) {
-    return assessmentFailure('mock_blocked', 'Mock 输出仅供测试，不能生成预测建议。', evalResult.metrics);
+  if (evalResult?.metrics?.isMock === true || evalResult?.isMock === true || evalResult?.provider === 'mock' || /mock/i.test(evalResult?.model ?? '')) {
+    return assessmentFailure('mock_blocked', 'Mock 输出仅供测试，不能生成预测建议。', evalResult?.metrics ?? null);
   }
 
   const anchor = getSharpAnchor(state);
@@ -642,7 +642,7 @@ export function buildOpportunityAssessment(state, evalResult, { stake = null, pr
   }
 
   const rawValue = provider === 'agent' ? evalResult?.probability
-    : evalResult?.answers?.jev_probability_estimate?.noul ?? evalResult?.answers?.calibrated_prob?.noul;
+    : evalResult?.answers?.outcome_probability?.noul ?? evalResult?.answers?.probability_estimate?.noul ?? evalResult?.answers?.calibrated_prob?.noul;
   const modelProbability = typeof rawValue === 'number' ? rawValue : NaN;
   if (rawValue === null || rawValue === undefined || rawValue === '' ||
       !Number.isFinite(modelProbability) || modelProbability < 0 || modelProbability > 1) {
@@ -774,7 +774,7 @@ export function buildOpportunityAssessment(state, evalResult, { stake = null, pr
       unverifiedIndependentProbability: anchor.status === 'unverified' ? anchor.unverifiedProbability : null,
       evaluationProvider: provider,
       modelProbability,
-      jevProbability: provider === 'jev' ? modelProbability : null,
+      decisionProbability: provider === 'decision' ? modelProbability : null,
       agentProbability: provider === 'agent' ? modelProbability : null,
       probability,
       probabilitySource: anchor.status === 'verified'
@@ -804,7 +804,7 @@ export function buildOpportunityAssessment(state, evalResult, { stake = null, pr
       }
     },
     metrics: evalResult.metrics ?? null,
-    rawJevResult: provider === 'jev' ? evalResult : null,
+    rawDecisionResult: provider === 'decision' ? evalResult : null,
     rawAgentAssessment: provider === 'agent' ? evalResult : null
   };
 }
@@ -1165,21 +1165,30 @@ export async function scanMarkets({
  */
 export async function evaluateOpportunity(state, {
   model = null,
+  decisionProvider = null,
+  baseUrl = null,
   stake = null,
   provider = 'auto',
   runtimeConfig,
   timeoutMs = 15000,
-  evaluator = evaluateSystemOne
+  evaluator = evaluateDecision
 } = {}) {
   if (!state || typeof state !== 'object' || !state.market) {
     throw new Error('必须传入现场真实的特征工程数据 State，严禁使用假数据！');
   }
-  if (!['auto', 'agent', 'jev'].includes(provider)) {
-    return assessmentFailure('invalid_provider', 'provider 必须为 auto、agent 或 jev。');
+  if (!['auto', 'agent', 'decision'].includes(provider)) {
+    return assessmentFailure('invalid_provider', 'provider 必须为 auto、agent 或 decision。');
   }
-  // A key inherited from a harness does not enable Jev: the project .env is the switch.
-  const config = runtimeConfig ?? getConfig();
-  const hasKey = typeof config.apiKey === 'string' && Boolean(config.apiKey.trim());
+  // Inherited process-level API keys never enable decision model calls without project .env enablement.
+  const configOverrides = {};
+  if (typeof model === 'string' && model.trim()) configOverrides.model = model.trim();
+  if (typeof decisionProvider === 'string' && decisionProvider.trim()) configOverrides.provider = decisionProvider.trim();
+  if (typeof baseUrl === 'string' && baseUrl.trim()) configOverrides.baseUrl = baseUrl.trim();
+  const config = runtimeConfig ?? getConfig(configOverrides);
+  const hasEnabledConfig = Boolean(config && (config.enabled !== undefined
+    ? config.enabled
+    : ((typeof config.apiKey === 'string' && Boolean(config.apiKey.trim())) ||
+       (typeof config.endpoint === 'string' && Boolean(config.endpoint.trim())))));
   const agentInput = state.agentAssessment;
   const agentFailure = agentInput == null ? null : validateAgentAssessment(state, agentInput);
   const evaluation = {
@@ -1187,8 +1196,10 @@ export async function evaluateOpportunity(state, {
     provider: null,
     mode: null,
     reason: null,
-    jevStatus: provider === 'agent' ? 'not_requested' : hasKey ? 'configured' : 'not_configured',
-    jevError: null
+    model: config?.model ?? model ?? null,
+    decisionProvider: config?.provider ?? decisionProvider ?? null,
+    decisionStatus: provider === 'agent' ? 'not_requested' : hasEnabledConfig ? 'configured' : 'not_configured',
+    decisionError: null
   };
   const finish = (assessment, selected, reason) => {
     const usedAgent = Boolean(agentInput) && !agentFailure;
@@ -1199,7 +1210,7 @@ export async function evaluateOpportunity(state, {
     }
     assessment.evaluation = {
       ...evaluation, provider: selected, reason,
-      mode: selected === 'agent' ? 'agent_only' : selected === 'jev' ? usedAgent ? 'agent_with_jev' : 'jev_only' : null
+      mode: selected === 'agent' ? 'agent_only' : selected === 'decision' ? usedAgent ? 'agent_with_decision' : 'decision_only' : null
     };
     if (assessment.success && usedAgent) {
       assessment.rawAgentAssessment = agentInput;
@@ -1208,10 +1219,10 @@ export async function evaluateOpportunity(state, {
       assessment.forecast.agentEvaluatedAt = agentInput.evaluatedAt;
       assessment.forecast.agentExpiresAt = agentInput.expiresAt ?? null;
       assessment.decision.agentSuggestedAction = agentInput.action;
-      assessment.decision.agentJevProbabilityDifference = selected === 'jev'
-        ? assessment.forecast.jevProbability - agentInput.probability : null;
-      // Jev can advise, but cannot override the host Agent's explicit abstention.
-      if (selected === 'jev' && agentInput.action !== 'enter' &&
+      assessment.decision.agentDecisionProbabilityDifference = selected === 'decision'
+        ? assessment.forecast.decisionProbability - agentInput.probability : null;
+      // Decision model can advise, but cannot override the host Agent's explicit abstention.
+      if (selected === 'decision' && agentInput.action !== 'enter' &&
           assessment.decision.modelSuggestedAction === 'execute_plus_ev') {
         assessment.decision.action = 'agent_review_required';
         assessment.decision.readyForHumanApproval = false;
@@ -1231,9 +1242,9 @@ export async function evaluateOpportunity(state, {
   };
   if (agentFailure) return finish(agentFailure, null, 'invalid_agent_input');
   if (provider === 'agent') return useAgent('explicit_agent');
-  if (!hasKey) {
-    if (provider === 'auto') return useAgent('jev_not_configured');
-    return finish(assessmentFailure('jev_disabled', '.env 未配置 TYPESAFE_API_KEY，Jev 已禁用；使用 auto 或 agent 模式可继续。'), null, 'jev_not_configured');
+  if (!hasEnabledConfig) {
+    if (provider === 'auto') return useAgent('decision_not_configured');
+    return finish(assessmentFailure('decision_disabled', '.env 未启用决策模型（需配置 DECISION_API_KEY 或本机回环网关）；使用 auto 或 agent 模式可继续。'), null, 'decision_not_configured');
   }
 
   let anchor;
@@ -1262,16 +1273,17 @@ export async function evaluateOpportunity(state, {
     direction: {
       type: 'choice',
       instructions: {
+        question: 'Which action is best supported for the named target outcome?',
         goal: 'Estimate the target outcome from the supplied evidence and assess its gross expected margin. Execution limits and authorization are checked separately by code.',
-        inputs: 'A verified independent, dejuiced bookmaker probability is the only external probability anchor. If none is supplied, estimate the target outcome from the available evidence and state that the estimate is uncalibrated. Treat missing liquidity, roster, fatigue, bankroll, and cost data as unknown; never infer safe or favorable values from missing fields. Evaluate the named target outcome only and do not interpret execution restrictions as evidence for either side.',
-        criteria: {
-          execute_plus_ev: 'The supplied evidence supports a positive expected margin (> 3%). If the probability is not independently anchored, treat this only as an uncalibrated model estimate and never describe it as verified edge.',
-          reject_negative_ev: 'The trade exhibits negative EV, insufficient margin buffer (< 3%), or unacceptable roster/fatigue disruption risks.',
-          pass_no_bet: 'The book is illiquid, evidence is insufficient, or fair pricing is ambiguous.'
-        }
+        inputs: 'A verified independent, dejuiced bookmaker probability is the only external probability anchor. If none is supplied, estimate the target outcome from the available evidence and state that the estimate is uncalibrated. Treat missing liquidity, roster, fatigue, bankroll, and cost data as unknown; never infer safe or favorable values from missing fields. Evaluate the named target outcome only and do not interpret execution restrictions as evidence for either side.'
+      },
+      criteria: {
+        execute_plus_ev: 'The supplied evidence supports a positive expected margin (> 3%). If the probability is not independently anchored, treat this only as an uncalibrated model estimate and never describe it as verified edge.',
+        reject_negative_ev: 'The trade exhibits negative EV, insufficient margin buffer (< 3%), or unacceptable roster/fatigue disruption risks.',
+        pass_no_bet: 'The book is illiquid, evidence is insufficient, or fair pricing is ambiguous.'
       }
     },
-    jev_probability_estimate: {
+    outcome_probability: {
       type: 'noul',
       instructions: 'Estimate the probability (0.0 to 1.0) that the explicitly named target outcome wins from the supplied evidence. This is a model estimate, not a statistically calibrated probability. Do not invent missing odds, liquidity, roster, fatigue, bankroll, or cost data.'
     },
@@ -1290,21 +1302,32 @@ export async function evaluateOpportunity(state, {
 
   let evalResult;
   try {
-    evalResult = await evaluator({ state: evaluationState, questions, model, forceMock: false, runtimeConfig: config, timeoutMs });
+    evalResult = await evaluator({
+      state: evaluationState,
+      questions,
+      model,
+      ...(decisionProvider ? { provider: decisionProvider } : {}),
+      ...(baseUrl ? { baseUrl } : {}),
+      forceMock: false,
+      runtimeConfig: config,
+      timeoutMs
+    });
   } catch (error) {
-    evaluation.jevStatus = 'failed';
-    evaluation.jevError = { code: error.code || 'evaluation_failed', message: 'Jev 评估未完成。' };
-    const outageCodes = ['TYPESAFE_API_REQUEST_FAILED', 'TYPESAFE_API_HTTP_ERROR', 'TYPESAFE_API_TIMEOUT'];
+    evaluation.decisionStatus = 'failed';
+    evaluation.decisionError = { code: error.code || 'evaluation_failed', message: '决策模型评估未完成。' };
+    const outageCodes = ['DECISION_API_REQUEST_FAILED', 'DECISION_API_HTTP_ERROR', 'DECISION_API_TIMEOUT'];
     if (provider === 'auto' && agentInput && outageCodes.includes(error.code)) {
-      return useAgent('jev_unavailable_using_agent');
+      return useAgent('decision_unavailable_using_agent');
     }
-    return finish(assessmentFailure(error.code || 'evaluation_failed', 'Jev 评估失败；没有生成替代概率。'), null, 'jev_failed');
+    return finish(assessmentFailure(error.code || 'evaluation_failed', '决策模型评估失败；没有生成替代概率。'), null, 'decision_failed');
   }
 
   try {
-    const assessment = buildOpportunityAssessment(state, evalResult, { stake, provider: 'jev' });
-    evaluation.jevStatus = assessment.success ? 'succeeded' : 'invalid_result';
-    return finish(assessment, assessment.success ? 'jev' : null, 'configured_jev');
+    const assessment = buildOpportunityAssessment(state, evalResult, { stake, provider: 'decision' });
+    evaluation.decisionStatus = assessment.success ? 'succeeded' : 'invalid_result';
+    evaluation.model = evalResult?.model ?? evaluation.model;
+    evaluation.decisionProvider = evalResult?.provider ?? evaluation.decisionProvider;
+    return finish(assessment, assessment.success ? 'decision' : null, 'configured_decision');
   } catch (error) {
     return finish(assessmentFailure('invalid_assessment_input', error.message, evalResult?.metrics), null, 'invalid_input');
   }
@@ -1611,10 +1634,13 @@ async function main() {
 核心指令 (只接受现场真实数据，严禁 Demo 与伪造数据):
   --scan                  扫描现场高流动性市场 (--l1Category esports --limit 5；limit 为市场数，每个市场保留全部选项)
   --evaluate              评估并输出概率来源/毛净EV状态 (单个 state 或同一市场的 state 数组)
-  --provider <mode>       auto (默认)：.env 有 Key 时使用 Jev，无 Key 时使用 Agent；agent / jev 显式选择
+  --provider <mode>       auto (默认)：.env 启用决策模型时调用，否则使用 Agent；agent / decision 显式选择
+  --model <id>            指定决策模型 (如 models/gemini-decision-2, nvidia/nemotron-3.5-decision-8b, @cf/cloudflare/clef)
+  --decision-provider <p> 指定协议适配器 (auto | magpie | gemini | openai | openrouter | cloudflare | nvidia | decisions)
+  --base-url <url>        覆盖网关基础 URL (如 http://127.0.0.1:3425)
   --stdin                 从标准输入读取评估 JSON；也可用 --json <JSON> 或 --file <path>
   --describe-input        输出跨 harness 的输入契约与 Agent 分析 schema，无网络请求
-  --timeout-ms <ms>       Jev 请求期限，默认 15000；仅影响可选 Jev 调用
+  --timeout-ms <ms>       决策模型请求期限，默认 15000；仅影响可选模型调用
   --score-file <path>     只读评分用户提供的 JSONL 历史 (workflow/market/human 概率与赛果)
   --quote                 向盘口请求精确深度报价 (--tokenId <id> --marketTopicId <id> [--amount <num> 未声明默认 1.0])
   --execute               执行链上下单 (--quoteId <id> --amountIn <num> --approved) [安全闸门与 30% 敞口硬约束强制拦截]
@@ -1648,7 +1674,7 @@ async function main() {
         rule: '(openExposureUsd + stake) <= maxOpenExposureRatio * (accountBalanceUsd + openExposureUsd)；余额与在途本金须实时读取，任一缺失为 unknown',
         executionGate: 'executePrediction 与 --execute 执行前强制读取报价实际扣款 amountIn 与最新钱包余额/在途持仓，未通过评估或超限时物理阻断且不得调用下单执行器'
       },
-      provider: { default: 'auto', modes: ['auto', 'agent', 'jev'], enableJev: '项目 .env 中的非空 TYPESAFE_API_KEY' },
+      provider: { default: 'auto', modes: ['auto', 'agent', 'decision'], enableDecisionModel: '项目 .env 中的非空 DECISION_API_KEY 或本机回环网关' },
       transport: ['--stdin', '--json', '--file'],
       persistence: 'none',
       authorization: '交易仍需人类批准并显式 --approved；概率估计不构成授权'
@@ -1730,7 +1756,7 @@ async function main() {
     }
     console.log('6. [PASS] 执行阶段 30% 敞口硬约束物理拦截校验通过 (超限时 orderExecutor 零调用)');
 
-    console.log('\n>>> [TEST] 本地检查通过；未调用 Jev API、BAW 或真实钱包。\n');
+    console.log('\n>>> [TEST] 本地检查通过；未调用决策模型 API、BAW 或真实钱包。\n');
     process.exit(0);
   }
 
@@ -1780,8 +1806,14 @@ async function main() {
     const amountArg = getArg('--amount');
     const stake = amountArg ? parseFloat(amountArg) : null;
     const modelArg = getArg('--model') || null;
+    const decisionProviderArg = getArg('--decision-provider') || null;
+    const baseUrlArg = getArg('--base-url') || null;
     const options = {
-      stake, model: modelArg, provider: getArg('--provider') || 'auto',
+      stake,
+      model: modelArg,
+      decisionProvider: decisionProviderArg,
+      baseUrl: baseUrlArg,
+      provider: getArg('--provider') || 'auto',
       timeoutMs: getArg('--timeout-ms') === null ? 15000 : Number(getArg('--timeout-ms'))
     };
     const evalRes = Array.isArray(state)

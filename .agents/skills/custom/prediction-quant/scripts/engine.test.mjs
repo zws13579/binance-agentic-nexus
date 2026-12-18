@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import {
   quotePrediction, executePrediction,
-  buildPredictionTradeState, buildOpportunityAssessment, MAX_OPEN_EXPOSURE_RATIO
+  buildPredictionTradeState, buildOpportunityAssessment,
+  evaluateOpportunity, evaluateMarketOutcomes, MAX_OPEN_EXPOSURE_RATIO
 } from './engine.mjs';
 
 const quote = { tokenId: 'token_test', marketTopicId: 'topic_test' };
@@ -458,4 +459,198 @@ console.log(JSON.stringify({ success: true, args }));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('evaluateOpportunity supports decision provider, strips agent/allowed from model state, and preserves abstention veto', async () => {
+  const now = new Date().toISOString();
+  const captured = [];
+  const state = buildPredictionTradeState({
+    market: 'Team A vs Team B',
+    eventId: 'evt-1',
+    marketId: 'mkt-1',
+    tokenId: 'tok-a',
+    targetOutcome: 'Team A',
+    opponentOutcome: 'Team B',
+    marketPrice: 0.45,
+    marketObservedAt: now,
+    liquidityUsd: 5000,
+    executionCosts: { totalUsd: 0.02, stakeUsd: 1.0, source: 'unit-test', observedAt: now },
+    agentAssessment: {
+      eventId: 'evt-1',
+      marketId: 'mkt-1',
+      targetOutcome: 'Team A',
+      probability: 0.44,
+      action: 'pass',
+      source: 'test-agent',
+      evaluatedAt: now,
+      rationale: 'Agent abstains due to uncertainty.'
+    },
+    bankroll: { targetActionAllowed: true, maxBetUsd: 5, balance: 20, openExposureUsd: 0 }
+  });
+
+  const result = await evaluateOpportunity(state, {
+    provider: 'decision',
+    model: 'models/gemini-decision-2',
+    runtimeConfig: { enabled: true, endpoint: 'http://127.0.0.1:3425/v1/decisions', model: 'models/gemini-decision-2' },
+    evaluator: async req => {
+      captured.push(req);
+      assert.equal(req.state.agentAssessment, undefined);
+      assert.equal(req.state.allowed, undefined);
+      assert.equal(req.questions.direction.type, 'choice');
+      assert.ok(req.questions.direction.criteria);
+      assert.equal(req.questions.outcome_probability.type, 'noul');
+      assert.equal(req.questions.risk_score.type, 'score');
+      return {
+        model: 'models/gemini-decision-2',
+        provider: 'magpie',
+        protocol: 'decisions_map',
+        answers: {
+          direction: {
+            type: 'choice',
+            choice: 'execute_plus_ev',
+            confidence: 0.85,
+            probabilities: { execute_plus_ev: 0.85, reject_negative_ev: 0.05, pass_no_bet: 0.10 }
+          },
+          outcome_probability: { type: 'noul', noul: 0.62, confidence: 0.62 },
+          risk_score: { type: 'score', score: 1.2, confidence: 0.6 }
+        },
+        metrics: { latencyMs: 120, costUsd: 0.00001, isMock: false }
+      };
+    }
+  });
+
+  assert.equal(captured.length, 1);
+  assert.equal(result.success, true);
+  assert.equal(result.evaluation.provider, 'decision');
+  assert.equal(result.evaluation.mode, 'agent_with_decision');
+  assert.equal(result.forecast.decisionProbability, 0.62);
+  assert.equal(result.decision.action, 'agent_review_required');
+  assert.equal(result.decision.readyForHumanApproval, false);
+  assert.ok(result.decision.executionEligibility.blockers.includes('agent_did_not_recommend_entry'));
+});
+
+test('evaluateOpportunity handles disabled config, auto outage fallback, mock rejection, and paired market checks', async () => {
+  const now = new Date().toISOString();
+  const mkState = (outcome, price, action, prob) =>
+    buildPredictionTradeState({
+      market: 'Team A vs Team B',
+      eventId: 'evt-2',
+      marketId: 'mkt-2',
+      tokenId: `tok-${outcome}`,
+      targetOutcome: outcome,
+      opponentOutcome: outcome === 'A' ? 'B' : 'A',
+      marketPrice: price,
+      marketObservedAt: now,
+      liquidityUsd: 5000,
+      executionCosts: { totalUsd: 0.01, stakeUsd: 1.0, source: 'unit-test', observedAt: now },
+      agentAssessment: {
+        eventId: 'evt-2',
+        marketId: 'mkt-2',
+        targetOutcome: outcome,
+        probability: prob,
+        action,
+        source: 'test-agent',
+        evaluatedAt: now,
+        rationale: 'Evidence check.'
+      },
+      bankroll: { targetActionAllowed: true, maxBetUsd: 5, balance: 20, openExposureUsd: 0 }
+    });
+
+  // Disabled explicit decision fails
+  const disabled = await evaluateOpportunity(mkState('A', 0.4, 'enter', 0.6), {
+    provider: 'decision',
+    runtimeConfig: { enabled: false }
+  });
+  assert.equal(disabled.success, false);
+  assert.equal(disabled.status, 'decision_disabled');
+
+  // Auto outage falls back to valid agent assessment
+  const fallback = await evaluateOpportunity(mkState('A', 0.4, 'enter', 0.6), {
+    provider: 'auto',
+    runtimeConfig: { enabled: true, endpoint: 'https://example.com/v1/decisions', apiKey: 'k' },
+    evaluator: async () => {
+      const err = new Error('timeout');
+      err.code = 'DECISION_API_TIMEOUT';
+      throw err;
+    }
+  });
+  assert.equal(fallback.success, true);
+  assert.equal(fallback.evaluation.provider, 'agent');
+  assert.equal(fallback.evaluation.reason, 'decision_unavailable_using_agent');
+
+  // Mock result blocked
+  const mockBlocked = await evaluateOpportunity(mkState('A', 0.4, 'enter', 0.6), {
+    provider: 'decision',
+    runtimeConfig: { enabled: true, endpoint: 'http://127.0.0.1:3425/v1/decisions' },
+    evaluator: async () => ({
+      model: 'models/gemini-decision-2 (deterministic-mock)',
+      answers: {
+        direction: { type: 'choice', choice: 'execute_plus_ev', probabilities: { execute_plus_ev: 1, reject_negative_ev: 0, pass_no_bet: 0 } },
+        outcome_probability: { type: 'noul', noul: 0.5 }
+      },
+      metrics: { isMock: true }
+    })
+  });
+  assert.equal(mockBlocked.success, false);
+  assert.equal(mockBlocked.status, 'mock_blocked');
+
+  // Paired market outcomes with single candidate
+  const paired = await evaluateMarketOutcomes(
+    [mkState('A', 0.4, 'enter', 0.62), mkState('B', 0.6, 'reject', 0.38)],
+    {
+      provider: 'decision',
+      runtimeConfig: { enabled: true, endpoint: 'http://127.0.0.1:3425/v1/decisions' },
+      evaluator: async req => ({
+        model: '@cf/cloudflare/clef-flash',
+        provider: 'magpie',
+        answers: req.state.targetOutcome === 'A'
+          ? {
+              direction: { type: 'choice', choice: 'execute_plus_ev', confidence: 0.8, probabilities: { execute_plus_ev: 0.8, reject_negative_ev: 0.1, pass_no_bet: 0.1 } },
+              outcome_probability: { type: 'noul', noul: 0.62, confidence: null }
+            }
+          : {
+              direction: { type: 'choice', choice: 'reject_negative_ev', confidence: 0.8, probabilities: { execute_plus_ev: 0.1, reject_negative_ev: 0.8, pass_no_bet: 0.1 } },
+              outcome_probability: { type: 'noul', noul: 0.38, confidence: null }
+            },
+        metrics: { isMock: false }
+      })
+    }
+  );
+  assert.equal(paired.success, true);
+  assert.equal(paired.comparisonStatus, 'single_model_candidate');
+  assert.deepEqual(paired.candidateOutcomes, ['A']);
+
+  // Round 12 audit regression: injected loopback runtimeConfig without enabled flag works
+  const loopbackImplicit = await evaluateOpportunity(mkState('A', 0.4, 'enter', 0.62), {
+    provider: 'decision',
+    runtimeConfig: { endpoint: 'http://127.0.0.1:3425/v1/decisions', model: 'models/gemini-decision-2' },
+    evaluator: async () => ({
+      model: 'models/gemini-decision-2',
+      provider: 'magpie',
+      answers: {
+        direction: { type: 'choice', choice: 'execute_plus_ev', confidence: 0.8, probabilities: { execute_plus_ev: 0.8, reject_negative_ev: 0.1, pass_no_bet: 0.1 } },
+        outcome_probability: { type: 'noul', noul: 0.62, confidence: 0.62 }
+      },
+      metrics: { isMock: false }
+    })
+  });
+  assert.equal(loopbackImplicit.success, true);
+  assert.equal(loopbackImplicit.evaluation.provider, 'decision');
+
+  // Round 12 audit regression: top-level isMock / provider='mock' / mock model blocked even without metrics.isMock
+  const topLevelMockBlocked = await evaluateOpportunity(mkState('A', 0.4, 'enter', 0.6), {
+    provider: 'decision',
+    runtimeConfig: { endpoint: 'http://127.0.0.1:3425/v1/decisions' },
+    evaluator: async () => ({
+      model: 'models/gemini-decision-2 (deterministic-mock)',
+      provider: 'mock',
+      isMock: true,
+      answers: {
+        direction: { type: 'choice', choice: 'execute_plus_ev', probabilities: { execute_plus_ev: 1, reject_negative_ev: 0, pass_no_bet: 0 } },
+        outcome_probability: { type: 'noul', noul: 0.5 }
+      }
+    })
+  });
+  assert.equal(topLevelMockBlocked.success, false);
+  assert.equal(topLevelMockBlocked.status, 'mock_blocked');
 });
