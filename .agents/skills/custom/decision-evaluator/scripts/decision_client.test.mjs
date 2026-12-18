@@ -787,3 +787,125 @@ test('P1/P2 security & compatibility regression: official host boundary, provide
     assert.equal(wireModel, expected, `wire model for ${alias}`);
   }
 });
+
+test('Review follow-up regression: provider/endpoint mismatch, OpenRouter prefix stripping on native, dated aliases, and Cloudflare endpoint conflict', async () => {
+  const simplePayload = validateAndNormalizePayload({ state: 'BTC', questions: { ok: { type: 'noul', instructions: 'Ok?' } } });
+
+  // 1. Reject explicit provider vs official endpoint host mismatch before fetch
+  const conflictingConfigs = [
+    resolveDecisionConfig({
+      DECISION_PROVIDER: 'gemini',
+      DECISION_ENDPOINT: 'https://api.openai.com/v1/decisions',
+      DECISION_MODEL: 'gpt-6-luna',
+      DECISION_API_KEY: 'offline-key'
+    }),
+    resolveDecisionConfig({
+      DECISION_PROVIDER: 'openai',
+      DECISION_ENDPOINT: 'https://generativelanguage.googleapis.com/v1beta/decisions',
+      DECISION_MODEL: 'models/gemini-decision-2',
+      DECISION_API_KEY: 'offline-key'
+    }),
+    resolveDecisionConfig({
+      DECISION_PROVIDER: 'gemini',
+      DECISION_BASE_URL: 'https://api.openai.com',
+      DECISION_MODEL: 'gpt-6-luna',
+      DECISION_API_KEY: 'offline-key'
+    })
+  ];
+  for (const cfg of conflictingConfigs) {
+    assert.throws(
+      () => buildAdapterRequest(simplePayload, cfg),
+      err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_ENDPOINT'
+    );
+    await assert.rejects(
+      evaluateDecision({
+        state: 'BTC',
+        questions: { ok: { type: 'noul', instructions: 'Ok?' } },
+        runtimeConfig: cfg,
+        fetchImpl: async () => assert.fail('must reject provider/endpoint conflict before fetch')
+      }),
+      err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_ENDPOINT'
+    );
+  }
+
+  // 2. Native adapters strip openrouter/ prefixes when configured with OpenRouter catalog aliases
+  const geminiFromOr = resolveDecisionConfig({
+    DECISION_PROVIDER: 'gemini',
+    DECISION_MODEL: 'openrouter/google/gemini-decision-2',
+    GEMINI_API_KEY: 'offline-gem-key'
+  });
+  assert.equal(buildAdapterRequest(simplePayload, geminiFromOr).body.model, 'gemini-decision-2');
+
+  const openaiFromOr = resolveDecisionConfig({
+    DECISION_PROVIDER: 'openai',
+    DECISION_MODEL: 'openrouter/openai/gpt-6-luna',
+    OPENAI_API_KEY: 'offline-oai-key'
+  });
+  assert.equal(buildAdapterRequest(simplePayload, openaiFromOr).body.model, 'gpt-6-luna');
+
+  const nvidiaFromOr = resolveDecisionConfig({
+    DECISION_PROVIDER: 'nvidia',
+    DECISION_MODEL: 'openrouter/nvidia/nemotron-3.5-decision-8b',
+    NVIDIA_API_KEY: 'offline-nv-key'
+  });
+  assert.equal(buildAdapterRequest(simplePayload, nvidiaFromOr).body.model, 'nvidia/nemotron-3.5-decision-8b');
+
+  // 3. Dated bare OpenRouter aliases normalize vendor prefixes on both direct OpenRouter and Magpie
+  for (const [alias, expectedOr, expectedMagpie] of [
+    ['glide-v1.3-20261218', 'fastino/glide-v1.3-20261218', 'openrouter/fastino/glide-v1.3-20261218'],
+    ['fastino/glide-1.3-20261218', 'fastino/glide-v1.3-20261218', 'fastino/glide-1.3-20261218'],
+    ['gemini-decision-2-20261218', 'google/gemini-decision-2-20261218', 'gemini-decision-2-20261218'],
+    ['liquid/d1.2-20261116', 'liquid/d1.2-20261116', 'liquid/d1.2-20261116']
+  ]) {
+    const orCfg = resolveDecisionConfig({
+      DECISION_API_KEY: 'offline-or-key',
+      DECISION_PROVIDER: 'openrouter',
+      DECISION_MODEL: alias
+    });
+    assert.equal(orCfg.effectiveModel, expectedOr, `openrouter dated alias ${alias}`);
+    assert.equal(buildAdapterRequest(simplePayload, orCfg).body.model, expectedOr);
+
+    const magCfg = resolveDecisionConfig({
+      DECISION_BASE_URL: 'http://127.0.0.1:3425',
+      DECISION_MODEL: alias
+    });
+    assert.equal(magCfg.effectiveModel, expectedMagpie, `magpie dated alias ${alias}`);
+  }
+
+  // 4. Reject Cloudflare explicit endpoint model conflict, allow equivalent alias
+  const cfConflict = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_ENDPOINT: 'https://api.cloudflare.com/client/v4/accounts/acc-1/ai/run/@cf/cloudflare/clef',
+    DECISION_MODEL: '@cf/cloudflare/clef-flash',
+    CLOUDFLARE_API_TOKEN: 'offline-cf-token'
+  });
+  assert.throws(
+    () => buildAdapterRequest(simplePayload, cfConflict),
+    err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_MODEL'
+  );
+  await assert.rejects(
+    evaluateDecision({
+      state: 'BTC',
+      questions: { ok: { type: 'noul', instructions: 'Ok?' } },
+      model: '@cf/cloudflare/clef-flash',
+      runtimeConfig: {
+        enabled: true,
+        endpoint: 'https://api.cloudflare.com/client/v4/accounts/acc-1/ai/run/@cf/cloudflare/clef',
+        apiKey: 'offline-cf-token'
+      },
+      fetchImpl: async () => assert.fail('must reject Cloudflare endpoint vs overrideModel conflict before fetch')
+    }),
+    err => err.code === 'DECISION_INCOMPATIBLE_PROVIDER_MODEL'
+  );
+
+  const cfMatchingAlias = resolveDecisionConfig({
+    DECISION_PROVIDER: 'auto',
+    DECISION_ENDPOINT: 'https://api.cloudflare.com/client/v4/accounts/acc-1/ai/run/@cf/cloudflare/clef',
+    DECISION_MODEL: 'cloudflare-jev/@cf/cloudflare/clef',
+    CLOUDFLARE_API_TOKEN: 'offline-cf-token'
+  });
+  assert.equal(
+    buildAdapterRequest(simplePayload, cfMatchingAlias).url,
+    'https://api.cloudflare.com/client/v4/accounts/acc-1/ai/run/@cf/cloudflare/clef'
+  );
+});

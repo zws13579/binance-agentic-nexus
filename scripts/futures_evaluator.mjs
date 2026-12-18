@@ -140,11 +140,11 @@ function scrub(value) {
   if (Array.isArray(value)) return value.map(scrub);
   if (!object(value)) return value;
   const filtered = {};
-  const blockedControl = /^(?:agentAssessment|decisionAssessment|jevAssessment|allowed|permissions|riskLimits|executionChecks|tradePlan|direction|setupType|confidence|recommendation)$/i;
-  const blockedCredential = /^(?:apikey|secret|token|authorization)$|(?:apikey|secret|(?:access|refresh|auth|bearer|session|id|csrf)token|priv(?:ate)?key|accesskey|signingkey|password|passwd|passphrase|credential|authorization|cookie|mnemonic|seedphrase|(?:recovery|backup)phrase|(?:wallet|master|hd|private|account)seed|keystore|xprv|x(?:api|goog|mbx)key)/i;
+  const blockedControl = /^(?:agent(?:assessment|decision|direction|opinion|rationale|recommendation)|(?:decision|jev)assessment|allowed.*|.*permissions?|risklimits?|executionchecks?|tradeplans?|direction|setuptype|confidence|recommendations?)$/i;
+  const blockedCredential = /^(?:apikey|secret|token|authorization|seed)$|(?:apikey|secret|(?:access|refresh|auth|bearer|session|id|csrf)token|priv(?:ate)?key|accesskey|signingkey|(?:root|master|hd)key|password|passwd|passphrase|credential|authorization|cookie|mnemonic|seed(?:phrase|words?|key|hex|bytes?|entropy|backup|secret|material)|(?:recovery|backup|mnemonic)(?:phrase|words?|key|codes?|material)|(?:wallet|master|hd|private|account|recovery|backup|secret|root|bip39)seed|keystore|xprv|x(?:api|goog|mbx)key)/i;
   for (const [key, entry] of Object.entries(value)) {
     const normalizedKey = key.replace(/[\s_.-]+/g, '');
-    if (!blockedControl.test(key) && !blockedCredential.test(normalizedKey)) filtered[key] = scrub(entry);
+    if (!blockedControl.test(normalizedKey) && !blockedCredential.test(normalizedKey)) filtered[key] = scrub(entry);
   }
   return filtered;
 }

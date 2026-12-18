@@ -378,7 +378,7 @@ function inferProtocolFromEndpoint(endpoint, providerHint, model) {
 }
 
 function normalizeNvidiaModelId(model) {
-  const m = clean(model);
+  const m = clean(model).replace(/^openrouter\//i, '');
   if (/^nvidia\/nvidia\//i.test(m)) return m.slice('nvidia/'.length);
   if (/^nemotron-3\.5-decision-8b$/i.test(m)) return `nvidia/${m}`;
   return m;
@@ -387,14 +387,16 @@ function normalizeNvidiaModelId(model) {
 function normalizeOpenRouterModelId(model) {
   const m = clean(model);
   const stripped = m.toLowerCase().startsWith('openrouter/') ? m.slice('openrouter/'.length) : m;
-  if (/-\d{8}$/.test(stripped)) return stripped;
-  const entry = lookupExactCatalogModel(stripped);
+  const dateMatch = stripped.match(/(-\d{8})$/);
+  const dateSuffix = dateMatch ? dateMatch[1] : '';
+  const base = dateSuffix ? stripped.slice(0, -dateSuffix.length) : stripped;
+  const entry = lookupExactCatalogModel(base);
   if (entry?.defaultProvider === 'openrouter') {
-    return entry.id.replace(/^openrouter\//i, '');
+    return `${entry.id.replace(/^openrouter\//i, '')}${dateSuffix}`;
   }
   if (entry) {
     const orAlias = entry.aliases.find(a => a.toLowerCase().startsWith('openrouter/'));
-    if (orAlias) return orAlias.slice('openrouter/'.length);
+    if (orAlias) return `${orAlias.slice('openrouter/'.length)}${dateSuffix}`;
   }
   return stripped;
 }
@@ -411,6 +413,17 @@ function normalizeMagpieDecisionsModelId(model) {
   if (exact?.defaultProvider === 'openrouter') {
     return `openrouter/${exact.id.replace(/^openrouter\//i, '')}`;
   }
+  if (!cfStripped.includes('/')) {
+    const dateMatch = cfStripped.match(/(-\d{8})$/);
+    if (dateMatch) {
+      const dateSuffix = dateMatch[1];
+      const base = cfStripped.slice(0, -dateSuffix.length);
+      const datedExact = lookupExactCatalogModel(base);
+      if (datedExact?.defaultProvider === 'openrouter') {
+        return `openrouter/${datedExact.id.replace(/^openrouter\//i, '')}${dateSuffix}`;
+      }
+    }
+  }
   return cfStripped;
 }
 
@@ -419,6 +432,21 @@ function normalizeCloudflareModelId(model) {
   if (!m) return '@cf/cloudflare/clef';
   if (m.startsWith('@cf/')) return m;
   return `@cf/${m.replace(/^cloudflare\//i, 'cloudflare/')}`;
+}
+
+function extractCloudflareEndpointModel(endpoint) {
+  const raw = clean(endpoint);
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    const match = u.pathname.match(/\/ai\/run\/(.+?)\/?$/i);
+    if (match && clean(match[1])) {
+      return normalizeCloudflareModelId(decodeURIComponent(match[1]));
+    }
+  } catch {
+    // Ignore malformed endpoint URL here
+  }
+  return '';
 }
 
 function resolveMagpieRoute(baseUrl, model, explicitProvider) {
@@ -532,16 +560,10 @@ export function resolveDecisionConfig(fileEnv = {}, runtimeEnv = {}, overrides =
     endpoint = explicitEndpoint;
     protocol = inferProtocolFromEndpoint(endpoint, normalizedExplicitProvider, model);
     if (!explicitModel && protocol === 'cloudflare_native') {
-      try {
-        const u = new URL(endpoint);
-        const match = u.pathname.match(/\/ai\/run\/(.+?)\/?$/i);
-        if (match && clean(match[1])) {
-          const pathModel = normalizeCloudflareModelId(decodeURIComponent(match[1]));
-          model = pathModel;
-          effectiveModel = pathModel;
-        }
-      } catch {
-        // Keep default model if malformed URL
+      const pathModel = extractCloudflareEndpointModel(endpoint);
+      if (pathModel) {
+        model = pathModel;
+        effectiveModel = pathModel;
       }
     }
     if (protocol === 'nvidia_nim') effectiveModel = normalizeNvidiaModelId(model);
@@ -792,9 +814,9 @@ function serializeStateForTextInput(state) {
 function inferModelFamily(model) {
   const m = clean(model);
   if (!m) return null;
-  const entry = lookupExactCatalogModel(m);
+  const entry = lookupExactCatalogModel(m) || lookupExactCatalogModel(m.replace(/-\d{8}$/, ''));
   if (entry?.family) return entry.family;
-  const lower = m.toLowerCase();
+  const lower = m.toLowerCase().replace(/^openrouter\//, '');
   if (/^(?:google\/)?(?:models\/)?gemini-/.test(lower)) return 'gemini';
   if (/^(?:openai\/|codex\/)?gpt-/.test(lower)) return 'openai';
   if (lower.startsWith('nvidia/')) return 'nemotron';
@@ -802,6 +824,23 @@ function inferModelFamily(model) {
   if (lower.startsWith('liquid/')) return 'liquid';
   if (lower.startsWith('fastino/')) return 'fastino';
   return null;
+}
+
+function assertProviderEndpointCompatibility(resolvedConfig) {
+  const endpoint = clean(resolvedConfig.endpoint);
+  if (!endpoint) return;
+  const officialEndpointProvider = getOfficialProviderForUrl(endpoint);
+  if (!officialEndpointProvider) return;
+  const rawProvider = clean(resolvedConfig.provider).toLowerCase();
+  if (!rawProvider || rawProvider === 'auto') return;
+  const normalizedProvider = rawProvider === 'google' ? 'gemini' : rawProvider;
+  if (normalizedProvider !== officialEndpointProvider) {
+    const err = new Error(
+      `Provider "${rawProvider}" conflicts with official endpoint host for "${officialEndpointProvider}".`
+    );
+    err.code = 'DECISION_INCOMPATIBLE_PROVIDER_ENDPOINT';
+    throw err;
+  }
 }
 
 function assertProviderModelCompatibility(effectiveModel, resolvedConfig) {
@@ -847,23 +886,44 @@ function assertProviderModelCompatibility(effectiveModel, resolvedConfig) {
     err.code = 'DECISION_INCOMPATIBLE_PROVIDER_MODEL';
     throw err;
   }
+
+  if (protocol === 'cloudflare_native' && endpoint) {
+    const endpointModel = extractCloudflareEndpointModel(endpoint);
+    const requestedCfModel = normalizeCloudflareModelId(effectiveModel);
+    if (endpointModel && requestedCfModel && endpointModel.toLowerCase() !== requestedCfModel.toLowerCase()) {
+      const err = new Error(
+        `Cloudflare endpoint targets model "${endpointModel}", conflicting with requested model "${effectiveModel}".`
+      );
+      err.code = 'DECISION_INCOMPATIBLE_PROVIDER_MODEL';
+      throw err;
+    }
+  }
 }
 
 function formatEffectiveModelForProtocol(model, protocol, endpoint, provider = '') {
   const m = clean(model);
   const p = clean(provider).toLowerCase();
   const officialProvider = endpoint ? getOfficialProviderForUrl(endpoint) : '';
+  let pathname = '';
+  try {
+    if (endpoint) pathname = new URL(endpoint).pathname.toLowerCase();
+  } catch {
+    // Ignore malformed endpoint here
+  }
   if (protocol === 'gemini_native') {
-    return m.replace(/^(?:google\/)?(?:models\/)?/i, '');
+    return m.replace(/^(?:openrouter\/)?(?:google\/)?(?:models\/)?/i, '');
   }
   if (protocol === 'openai_decisions') {
-    if (officialProvider === 'openai') {
-      return m.replace(/^(?:openai\/|codex\/)/i, '');
+    if ((p === 'openai' || officialProvider === 'openai') && !pathname.includes('/v1/magpie/native/nvidia/')) {
+      return m.replace(/^(?:openrouter\/)?(?:openai\/|codex\/)/i, '');
     }
     return m;
   }
   if (protocol === 'nvidia_nim') {
     return normalizeNvidiaModelId(m);
+  }
+  if (protocol === 'cloudflare_native') {
+    return inferModelFamily(m) === 'clef' ? normalizeCloudflareModelId(m) : m;
   }
   if (protocol === 'decisions_map') {
     if (p === 'openrouter' || officialProvider === 'openrouter') {
@@ -893,6 +953,7 @@ export function buildAdapterRequest(normalized, resolvedConfig) {
     resolvedConfig.provider
   );
 
+  assertProviderEndpointCompatibility(resolvedConfig);
   assertProviderModelCompatibility(effectiveModel, resolvedConfig);
 
   const catalogEntry = lookupCatalogModel(effectiveModel) || lookupCatalogModel(resolvedConfig.model);

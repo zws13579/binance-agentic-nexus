@@ -400,3 +400,66 @@ test('futures evaluator scrubs credential key variants from evidence and nested 
   assert.equal(capturedState.evidence[0].nestedWallet['recovery phrase'], undefined);
   assert.doesNotMatch(JSON.stringify(capturedState), /offline-leak-/);
 });
+
+test('futures evaluator scrubs bare seed, recovery material aliases, and snake/spaced control keys', async () => {
+  const input = makeValidInput({
+    evidence: [
+      {
+        source: 'wallet-audit-report',
+        seed: 'offline-seed-1',
+        recoverySeed: 'offline-seed-2',
+        seed_words: 'offline-seed-3',
+        'seed words': 'offline-seed-4',
+        recovery_words: 'offline-seed-5',
+        backup_codes: 'offline-seed-6',
+        seedHex: 'offline-seed-7',
+        rootKey: 'offline-seed-8',
+        agent_assessment: { direction: 'SHORT' },
+        risk_limits: { maxLossUsd: 999 },
+        trade_plan: { entryPrice: 1 },
+        allowed_actions: ['OPEN_LONG'],
+        execution_checks: { flat: true },
+        setup_type: 'breakout',
+        trading_permissions: { canTrade: true },
+        nested: {
+          seed: 'offline-seed-9',
+          recovery_seed: 'offline-seed-10',
+          trade_plan: { stopLoss: 1 }
+        },
+        seedRound: 'Series A',
+        tokenPrice: 102.5,
+        observation: 'Orderflow remains balanced'
+      }
+    ]
+  });
+
+  const payload = buildDecisionPayload(input, { observedAt: iso(FIXED_NOW - 1000), facts: input });
+  const ev = payload.state.evidence[0];
+  assert.equal(ev.source, 'wallet-audit-report');
+  assert.equal(ev.seedRound, 'Series A');
+  assert.equal(ev.tokenPrice, 102.5);
+  assert.equal(ev.observation, 'Orderflow remains balanced');
+  for (const key of [
+    'seed',
+    'recoverySeed',
+    'seed_words',
+    'seed words',
+    'recovery_words',
+    'backup_codes',
+    'seedHex',
+    'rootKey',
+    'agent_assessment',
+    'risk_limits',
+    'trade_plan',
+    'allowed_actions',
+    'execution_checks',
+    'setup_type',
+    'trading_permissions'
+  ]) {
+    assert.equal(ev[key], undefined, `expected evidence.${key} to be scrubbed`);
+  }
+  assert.equal(ev.nested.seed, undefined);
+  assert.equal(ev.nested.recovery_seed, undefined);
+  assert.equal(ev.nested.trade_plan, undefined);
+  assert.doesNotMatch(JSON.stringify(payload.state), /offline-seed-/);
+});
